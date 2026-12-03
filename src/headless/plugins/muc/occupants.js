@@ -1,5 +1,5 @@
 /**
- * @typedef {module:plugin-muc-parsers.MemberListItem} MemberListItem
+ * @typedef {import('./types').MemberListItem} MemberListItem
  * @typedef {import('@converse/skeletor').ModelAttributes} ModelAttributes
  * @typedef {import('@converse/skeletor').CollectionOptions} CollectionOptions
  * @typedef {import('@converse/skeletor').Options} Options
@@ -100,7 +100,9 @@ class MUCOccupants extends Collection {
         removed_members.forEach((occupant) => {
             if (occupant.get('jid') === bare_jid) {
                 return;
-            } else if (occupant.get('show') === 'offline') {
+            } else if (occupant.get('presence') === 'offline') {
+                // Cleared first, so that the change is announced
+                occupant.save('affiliation', null);
                 occupant.destroy();
             } else {
                 occupant.save('affiliation', null);

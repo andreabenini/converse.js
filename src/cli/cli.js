@@ -1,5 +1,5 @@
 /**
- * converse-cli: a command line client of the Converse daemon.
+ * converse: a command line client of the Converse daemon.
  * Each invocation connects to the daemon's socket (starting the daemon if
  * it isn't running), makes its request, prints the result and exits. `watch`
  * alone stays connected, printing what arrives until it's stopped.
@@ -18,6 +18,9 @@ import { EXIT } from './exit-codes.js';
 import { commandHelp, overview } from './help.js';
 import { parseOptions, unexpectedOptions } from './options.js';
 
+/** The most words a command's name has, such as "rooms config set". */
+const MAX_COMMAND_WORDS = 3;
+
 /** Every option any command takes, for the parser. */
 const PARSE_OPTIONS = parseOptions(COMMANDS);
 
@@ -25,6 +28,8 @@ const PARSE_OPTIONS = parseOptions(COMMANDS);
 const EXIT_FOR_ERROR = {
     [ERRORS.NOT_FOUND]: EXIT.NOT_FOUND,
     [ERRORS.AMBIGUOUS]: EXIT.AMBIGUOUS,
+    [ERRORS.NOT_JOINED]: EXIT.NOT_JOINED,
+    [ERRORS.FORBIDDEN]: EXIT.FORBIDDEN,
 };
 
 /**
@@ -33,16 +38,17 @@ const EXIT_FOR_ERROR = {
  * a command for are shown as that command.
  */
 const COMMAND_FOR = {
-    'converse-daemon': 'converse-cli daemon start',
-    'daemon.status': 'converse-cli daemon status',
-    'daemon.stop': 'converse-cli daemon stop',
-    'contacts.list': 'converse-cli contacts',
-    'drafts.list': 'converse-cli drafts list',
-    'drafts.reject': 'converse-cli drafts reject',
-    'messages.list': 'converse-cli read',
-    'omemo.devices.list': 'converse-cli omemo devices',
-    'rooms.join': 'converse-cli rooms join',
-    'schedules.list': 'converse-cli schedules list',
+    'conversed': 'converse daemon start',
+    'daemon.status': 'converse daemon status',
+    'daemon.stop': 'converse daemon stop',
+    'contacts.list': 'converse contacts',
+    'drafts.list': 'converse drafts list',
+    'drafts.reject': 'converse drafts reject',
+    'messages.list': 'converse read',
+    'omemo.devices.list': 'converse omemo devices',
+    'rooms.create': 'converse rooms create',
+    'rooms.join': 'converse rooms join',
+    'schedules.list': 'converse schedules list',
 };
 
 /**
@@ -72,7 +78,7 @@ export async function main(argv, io) {
             options: PARSE_OPTIONS,
         });
     } catch (e) {
-        io.err(`converse-cli: ${e.message}. Run "converse-cli --help" for usage.\n`);
+        io.err(`converse: ${/** @type {Error} */ (e).message}. Run "converse --help" for usage.\n`);
         return EXIT.ERROR;
     }
     const { values, positionals } = parsed;
@@ -87,34 +93,36 @@ export async function main(argv, io) {
         try {
             io.out(overview(COMMANDS, getConfigDir(io.env), getSocketFromEnv(io.env)));
         } catch (e) {
-            return reportError(e, io);
+            return reportError(/** @type {Error} */ (e), io);
         }
         return EXIT.OK;
     }
 
     const asking = positionals[0] === 'help';
-    const [name, ...rest] = asking ? positionals.slice(1) : positionals;
+    const words = asking ? positionals.slice(1) : positionals;
     // Only the table's own entries count: "constructor" and "toString" aren't commands.
     const lookup = (key) => (Object.hasOwn(COMMANDS, key) ? key : undefined);
-    const [command, args] = lookup(name) ? [lookup(name), rest] : [lookup(`${name} ${rest[0]}`), rest.slice(1)];
-    // A group such as "drafts", given without its subcommand.
+    // The longest run of leading words that names a command, such as "rooms config set".
+    const length = [MAX_COMMAND_WORDS, 2, 1].find((n) => n <= words.length && lookup(words.slice(0, n).join(' ')));
+    const command = length ? lookup(words.slice(0, length).join(' ')) : undefined;
+    const args = length ? words.slice(length) : [];
+    // A group such as "drafts" or "rooms config", given without its subcommand.
+    const name = words.join(' ');
     const group = command ? [] : Object.keys(COMMANDS).filter((key) => key.startsWith(`${name} `));
-    if (group.length && rest.length === 0) {
+    if (group.length) {
         if (asking || values.help) {
             io.out(group.map((key) => commandHelp(key, COMMANDS[key])).join('\n'));
             return EXIT.OK;
         }
         const subcommands = group.map((key) => key.slice(name.length + 1));
         io.err(
-            `converse-cli: "${name}" needs one of: ${subcommands.join(', ')}. ` +
-                `Run "converse-cli help ${name}" for each one's usage.\n`,
+            `converse: "${name}" needs one of: ${subcommands.join(', ')}. ` +
+                `Run "converse help ${name}" for each one's usage.\n`,
         );
         return EXIT.ERROR;
     }
     if (!command) {
-        io.err(
-            `converse-cli: unknown command "${positionals.join(' ')}". Run "converse-cli --help" to list commands.\n`,
-        );
+        io.err(`converse: unknown command "${positionals.join(' ')}". Run "converse --help" to list commands.\n`);
         return EXIT.ERROR;
     }
     if (asking || values.help) {
@@ -124,15 +132,15 @@ export async function main(argv, io) {
     const unexpected = unexpectedOptions(COMMANDS[command], values);
     if (unexpected.length) {
         io.err(
-            `converse-cli: ${command} doesn't take ${unexpected.map((o) => `--${o}`).join(' or ')}. ` +
-                `Run "converse-cli help ${command}" for its options.\n`,
+            `converse: ${command} doesn't take ${unexpected.map((o) => `--${o}`).join(' or ')}. ` +
+                `Run "converse help ${command}" for its options.\n`,
         );
         return EXIT.ERROR;
     }
     try {
         return await COMMANDS[command].run({ ...io, args, options: values });
     } catch (e) {
-        return reportError(e, io);
+        return reportError(/** @type {Error} */ (e), io);
     }
 }
 
@@ -143,10 +151,10 @@ export async function main(argv, io) {
  */
 function reportError(e, io) {
     if (e instanceof UsageError) {
-        io.err(`converse-cli: ${e.message} Run "converse-cli --help" for usage.\n`);
+        io.err(`converse: ${e.message} Run "converse --help" for usage.\n`);
         return EXIT.ERROR;
     }
-    io.err(`converse-cli: ${inCommands(e)}\n`);
+    io.err(`converse: ${inCommands(e)}\n`);
     if (e instanceof AccountError) {
         e.candidates.forEach((c) => io.err(`  ${c}\n`));
         return e.reason === 'ambiguous' ? EXIT.AMBIGUOUS : EXIT.NOT_FOUND;

@@ -12,6 +12,7 @@ export type Paths = {
     audit: string; // Every send, draft and refusal, one JSON line each
     drafts: string; // Drafts not yet sent or withdrawn, and the id each was given
     rooms: string; // The rooms the daemon is meant to be in, and the nickname it uses in each
+    stream: string; // What resuming the XEP-0198 stream takes, kept across restarts
 };
 
 // A configured account: a file in the accounts directory.
@@ -38,6 +39,16 @@ export type DaemonRecord = {
  * agents get. The level is fixed by the socket a connection arrives on.
  */
 export type Access = 'full' | 'restricted';
+
+/**
+ * How a client connects to the daemon.
+ */
+export type ConnectOptions = {
+    consumer?: string; // Who is connecting; defaults to the configured consumer
+    access?: Access; // Which socket to connect to; defaults to full
+    spawn?: boolean; // Whether to start a daemon if none is running; defaults to true
+    env?: NodeJS.ProcessEnv;
+};
 
 /**
  * How the account acts. "owner_only": restricted sends are drafts for the owner,
@@ -109,6 +120,7 @@ export type Status = {
     pid: number;
     started: string; // ISO 8601
     uptime: number; // Seconds
+    rooms: { jid: string; entered: boolean }[]; // The rooms the daemon is meant to be in, and whether it's in each now
 };
 
 /**
@@ -176,14 +188,20 @@ export type MessageDTO = {
     // in a room, or the room's opaque occupant id if the occupant isn't known.
     reactions: Record<string, string[]>;
     // "received" for a message from someone else, "sent" for one of ours that
-    // went out, "failed" for one of ours that didn't, and "pending" for one of
-    // ours that was written without a connection and is sent once there is one.
-    // A failed or pending send stays in the history, but it isn't counted in
-    // the inbox, unread counts or activity.
+    // went out, "failed" for one of ours that didn't, or that a room turned
+    // down, and "pending" for one of ours that was written without a connection
+    // and is sent once there is one. A failed or pending send stays in the
+    // history, but it isn't counted in the inbox, unread counts or activity.
     status: 'received' | 'sent' | 'failed' | 'pending';
     // Why a failed send failed, as headless names it, such as "no-omemo-devices".
-    // Null for any other message.
+    // For a send a room didn't take, "not-in-room", or the room's error
+    // condition, such as "forbidden". Null for any other message.
     error_code: string | null;
+    // When one of our messages was confirmed, ISO 8601: in a room, when the
+    // room echoed it back to us; in a chat, when the recipient's client sent a
+    // receipt (XEP-0184), which not every client does. A correction is
+    // confirmed afresh. Null until then, and for a message from someone else.
+    delivered: string | null;
 };
 
 /**
@@ -192,8 +210,10 @@ export type MessageDTO = {
 export type OccupantDTO = {
     nick: string;
     jid: string | null; // Their bare JID, when the room reveals it
-    role: string; // "moderator", "participant", "visitor" or "none"
-    affiliation: string; // "owner", "admin", "member", "outcast" or "none"
+    presence: string; // "online", "chat", "away", "xa" or "dnd", from their presence in the room. Anything else shows as "online"
+    status: string | null; // Their status message in the room, or null if they set none. Untrusted
+    role: string; // "moderator", "participant", "visitor" or "none". Anything else shows as "none"
+    affiliation: string; // "owner", "admin", "member", "outcast" or "none". Anything else shows as "none"
 };
 
 /**
@@ -202,6 +222,59 @@ export type OccupantDTO = {
 export type RoomListing = {
     jid: string;
     name: string | null;
+};
+
+/**
+ * A room setting's value, as `rooms.config` shows it: a boolean for a yes/no
+ * setting, a list for one that takes several values, else a string, or null
+ * if it's unset. A password shows as "(hidden)".
+ */
+export type RoomSetting = boolean | string | string[] | null;
+
+/** JIDs by affiliation: "owner", "admin", "member" or "outcast". */
+export type AffiliationLists = Record<string, string[]>;
+
+/** A JID given an affiliation in a room. */
+export type AffiliationGrant = { jid: string; affiliation: string };
+
+/** A JID listed under an affiliation that would have demoted it, banned it or lifted its ban. */
+export type AffiliationKept = {
+    jid: string;
+    affiliation: string; // The one it kept
+    asked: string; // The one it was listed under
+};
+
+/** A setting `rooms.configure` changed, or would change. */
+export type SettingChange = { name: string; from: RoomSetting; to: RoomSetting };
+
+export type RoomCreated = {
+    created: boolean; // False if the room was there already, in which case it was left as it is
+    conversation: ConversationDTO;
+    nick: string | null; // Ours there, if we're in it
+    settings: Record<string, RoomSetting> | null; // The new room's settings, or null if it wasn't created
+    affiliations: AffiliationGrant[]; // Those given in the new room
+    kept: AffiliationKept[]; // Those not given, as they'd have taken an affiliation away, such as ours
+};
+
+export type RoomConfig = {
+    room: string;
+    settings: Record<string, RoomSetting>; // By name, which `rooms.create` and `rooms.configure` take as they are
+    affiliations: AffiliationLists; // The lists the room showed us
+    fields: {
+        name: string;
+        type: string; // The XEP-0004 field type
+        label: string | null; // As the server words it. Untrusted
+        value: RoomSetting;
+        options: string[] | null; // The values a list setting takes
+    }[];
+};
+
+export type RoomConfigured = {
+    room: string;
+    dry_run: boolean; // If true, nothing was changed
+    changes: SettingChange[];
+    affiliations: AffiliationGrant[];
+    kept: AffiliationKept[]; // Those not given, as they'd have taken an affiliation away
 };
 
 export type MessageList = {
@@ -219,6 +292,9 @@ export type SearchResult = {
     messages: MessageDTO[]; // Oldest first, each naming its conversation
 };
 
+// What a send says it's for: a MUC ("groupchat"), or one person ("chat").
+export type SendType = 'chat' | 'groupchat';
+
 /**
  * A send the agent asked for that didn't go to its recipient. In "owner_only"
  * and "bot" modes it went to the owner as text, and the owner sends it
@@ -229,6 +305,7 @@ export type SearchResult = {
 export type Draft = {
     id: string; // Short, and unique for the account, e.g. "d17"
     to: string; // Bare JID
+    type?: SendType; // As the send that queued it said, if it did
     consumer: string | null; // Who queued it
     created: string; // ISO 8601
 } & DraftAction;
@@ -293,7 +370,8 @@ export type ScheduleDTO = {
 export type AuditEntry = {
     consumer: string | null;
     to: string; // Bare JID
-    outcome: 'sent' | 'pending' | 'refused' | 'draft' | 'rejected';
+    // "failed" for a send the room didn't take: it's kept as a failed send
+    outcome: 'sent' | 'pending' | 'refused' | 'draft' | 'rejected' | 'failed';
     id?: string; // The DTO id, for a send
     draft?: string; // The draft's id, for a draft, a rejection, or a draft sent on approval
     approved_by?: Access; // For a draft sent on approval ("as_user" mode): the access level that approved it
@@ -303,6 +381,7 @@ export type AuditEntry = {
     mode?: Mode; // For a restricted send, a refusal of one, or a draft's rejection or approval
     route?: Route; // For a restricted send that was sent or drafted, and a draft's rejection or approval
     unencrypted?: boolean; // For a resend of a failed send in the clear
+    error_code?: string; // For a failed send, as in MessageDTO's error_code
 };
 
 export type Hello = {

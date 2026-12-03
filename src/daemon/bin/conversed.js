@@ -8,12 +8,19 @@
  */
 import { loadConfig } from '../config.js';
 import { start } from '../daemon.js';
+import { timestampLines } from '../timestamps.js';
+
+// Started by a client, the daemon writes to its log file: stamp its lines there,
+// but not in a terminal.
+for (const stream of [process.stdout, process.stderr]) {
+    if (!stream.isTTY) timestampLines(stream);
+}
 
 let daemon;
 try {
     daemon = await start(loadConfig());
 } catch (e) {
-    process.stderr.write(`converse-daemon: ${e.message}\n`);
+    process.stderr.write(`conversed: ${/** @type {Error} */ (e).message}\n`);
     process.exit(1);
 }
 

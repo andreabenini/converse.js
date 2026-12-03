@@ -225,7 +225,15 @@ export async function setUserJID(jid) {
  * @param {string} jid
  */
 export async function initSession(_converse, jid) {
-    const is_shared_session = _converse.api.settings.get('connection_options').worker;
+    /**
+     * *Hook* through which a plugin says that the user's session is shared by
+     * all tabs (as one held by a shared worker is), so that its data is kept
+     * where every tab can read it, rather than in this tab only.
+     * @event _converse#shouldShareSession
+     * @param {null} context
+     * @param {boolean} shared
+     */
+    const is_shared_session = await _converse.api.hook('shouldShareSession', null, false);
 
     const bare_jid = Strophe.getBareJidFromJid(jid).toLowerCase();
     const id = `converse.session-${bare_jid}`;
@@ -452,7 +460,7 @@ export async function attemptNonPreboundSession(credentials, automatic) {
      */
     let new_creds = credentials;
     try {
-        ({ credentials: new_creds } = await api.hook('beforeAttemptNonPreboundSession', this, {
+        ({ credentials: new_creds } = await api.hook('beforeAttemptNonPreboundSession', undefined, {
             credentials,
             automatic,
         }));
@@ -539,9 +547,7 @@ export async function savedLoginInfo(jid) {
 /**
  * @param {Object} [credentials]
  * @param {string} [credentials.jid]
- * @param {string} credentials.password
- * @param {Object} credentials.password
- * @param {string} credentials.password.ck
+ * @param {string|{ ck: string }} credentials.password
  * @param {boolean} [credentials.renewable] - Whether the source of the
  *  credentials can renew them if the server rejects them.
  * @returns {Promise<void>}
@@ -642,8 +648,8 @@ async function connect(credentials) {
 
 /**
  * @param {Model} model
- * @param {Object} attributes
- * @param {Object} options
+ * @param {Record<string, any>} attributes
+ * @param {Record<string, any>} [options]
  */
 export function safeSave(model, attributes, options) {
     if (isPersistableModel(model)) {

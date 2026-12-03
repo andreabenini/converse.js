@@ -12,6 +12,8 @@ import MUC from './muc.js';
 import MUCOccupant from './occupant.js';
 import MUCOccupants from './occupants.js';
 import affiliations_api from './affiliations/api.js';
+import owner_api from './owner/api.js';
+import { RoomSettingsError } from './owner/utils.js';
 import muc_api from './api.js';
 import search_api, { ChannelSearchRefusedError, clearSearchState, parseChannelSearchError } from './search.js';
 import _converse from '../../shared/_converse.js';
@@ -34,6 +36,8 @@ import {
     onStatusInitialized,
     onWindowStateChanged,
     registerDirectInvitationHandler,
+    startKeepingEntered,
+    stopKeepingEntered,
 } from './utils.js';
 import { computeAffiliationsDelta } from './affiliations/utils.js';
 import {
@@ -101,6 +105,9 @@ converse.plugins.add('converse-muc', {
             muc_history_max_stanzas: undefined,
             muc_instant_rooms: true,
             muc_nickname_from_jid: false,
+            // Seconds of silence from a MUC after which we check, with a XEP-0410 self-ping,
+            // that we're still in it. Also how long a join may go unanswered. 0 turns it off.
+            muc_ping_interval: 0,
             // The JID of a XEP-0433 channel search service. Set to an empty string to disable search.
             muc_search_service: 'api@search.jabber.network',
             muc_send_probes: false,
@@ -130,6 +137,7 @@ converse.plugins.add('converse-muc', {
         converse.env.muc_utils = { computeAffiliationsDelta };
         Object.assign(api, muc_api);
         Object.assign(api.rooms, affiliations_api);
+        Object.assign(api.rooms, owner_api);
         Object.assign(api.rooms, search_api);
 
         /**
@@ -176,6 +184,7 @@ converse.plugins.add('converse-muc', {
 
         const exports = {
             ChannelSearchRefusedError,
+            RoomSettingsError,
             MUC,
             MUCMessage,
             MUCMessages,
@@ -188,7 +197,7 @@ converse.plugins.add('converse-muc', {
         Object.assign(_converse.exports, exports);
         Object.assign(_converse, exports); // XXX DEPRECATED
 
-        /** @type {module:shared-api.APIEndpoint} */ (api.chatboxes.registry).add(CHATROOMS_TYPE, MUC);
+        api.chatboxes.registry.add(CHATROOMS_TYPE, MUC);
 
         if (api.settings.get('allow_muc_invitations')) {
             api.listen.on('connected', registerDirectInvitationHandler);
@@ -205,6 +214,12 @@ converse.plugins.add('converse-muc', {
         api.listen.on('chatBoxesFetched', autoJoinRooms);
         api.listen.on('connected', enterOfflineRooms);
         api.listen.on('disconnected', disconnectChatRooms);
+        api.listen.on('connected', startKeepingEntered);
+        api.listen.on('reconnected', startKeepingEntered);
+        api.listen.on('disconnected', stopKeepingEntered);
+        api.settings.listen.on('change:muc_ping_interval', () => {
+            if (api.connection.authenticated()) startKeepingEntered();
+        });
         api.listen.on('statusInitialized', onStatusInitialized);
         api.listen.on('parsePresence', onParsePresence);
 

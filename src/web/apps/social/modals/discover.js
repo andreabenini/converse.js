@@ -34,7 +34,7 @@ export default class SocialDiscoverModal extends BaseModal {
     initialize() {
         super.initialize();
         this.addEventListener(
-            'shown.bs.modal',
+            'converse:modal:shown',
             () => /** @type {HTMLInputElement} */ (this.querySelector('input[name="address"]'))?.focus(),
             false,
         );
@@ -53,7 +53,7 @@ export default class SocialDiscoverModal extends BaseModal {
         const { jid, node } = ev.detail ?? {};
         if (!jid || !node) return;
         api.trigger('openSocialFeed', { jid, node });
-        this.modal.hide();
+        this.close();
     }
 
     renderModal() {
@@ -98,13 +98,13 @@ export default class SocialDiscoverModal extends BaseModal {
         try {
             await api.microblog.followByAddress(address, { node, title });
             api.toast.show('feed-followed', { type: 'success', body: __('Now following this feed') });
-            this.modal.hide();
+            this.close();
         } catch (e) {
             log.error(e);
             const msg =
-                e?.name === 'FeedNotFound'
+                /** @type {Error} */ (e)?.name === 'FeedNotFound'
                     ? __('No feed found at that address')
-                    : e?.name === 'InvalidFeedAddress'
+                    : /** @type {Error} */ (e)?.name === 'InvalidFeedAddress'
                       ? __('Please enter a valid feed address')
                       : __('Sorry, following this feed failed');
             this.alert(msg, 'danger', false);
