@@ -5,7 +5,7 @@ import api from '../../shared/api/index.js';
 import converse from '../../shared/api/public.js';
 import log from '@converse/log';
 import { initStorage } from '../../utils/storage.js';
-import { rejectPresenceSubscription } from './utils.js';
+import { rejectPresenceSubscription, toRosterError } from './utils.js';
 
 const { Strophe, sizzle, stx, u, Stanza } = converse.env;
 
@@ -37,7 +37,7 @@ class RosterContacts extends Collection {
      */
     removeUnsavedContact(model) {
         const contact = this.get(model.get('jid'));
-        if (contact && contact.get('subscription') === undefined) {
+        if (contact?.isUnsaved() && !contact.get('requesting')) {
             contact.destroy();
         }
     }
@@ -163,11 +163,15 @@ class RosterContacts extends Collection {
 
     /**
      * Send an IQ stanza to the XMPP server to add a new roster contact.
-     * @param {import('./types').RosterContactAttributes} attributes
+     * @param {{ jid: string, name?: string, groups?: string[] }} attributes
+     * @returns {Promise<Element>}
+     * @throws {Error} If the server refused, or didn't answer in time
      */
-    sendContactAddIQ(attributes) {
-        const { jid, groups } = attributes;
+    async sendContactAddIQ(attributes) {
+        const { jid } = attributes;
         const name = attributes.name ? attributes.name : null;
+        // A group named twice is a bad request (RFC 6121, 2.3.3).
+        const groups = [...new Set(attributes.groups ?? [])];
         const iq = stx`
             <iq type="set" xmlns="jabber:client">
                 <query xmlns="${Strophe.NS.ROSTER}">
@@ -176,13 +180,23 @@ class RosterContacts extends Collection {
                     </item>
                 </query>
             </iq>`;
-        return api.sendIQ(iq);
+        try {
+            return await api.sendIQ(iq);
+        } catch (e) {
+            throw await toRosterError(e);
+        }
     }
 
     /**
      * Adds a {@link RosterContact} instance to {@link RosterContacts} and
      * optionally (if subscribe=true) subscribe to the contact's presence
      * updates which also adds the contact to the roster on the XMPP server.
+     *
+     * Someone already known locally, but not on the roster held by the
+     * server, is put on it. If they asked to see our presence, that accepts
+     * their request. A contact already on it gets the name and groups given,
+     * keeping those that aren't, and is only subscribed to if we haven't
+     * already asked.
      * @param {import('./types').RosterContactAttributes} attributes
      * @param {boolean} [persist=true] - Whether the contact should be persisted to the user's roster.
      * @param {boolean} [subscribe=true] - Whether we should subscribe to the contacts presence updates.
@@ -192,18 +206,15 @@ class RosterContacts extends Collection {
     async addContact(attributes, persist = true, subscribe = true, message = '') {
         const { jid, name } = attributes ?? {};
         if (!jid || !u.isValidJID(jid)) throw new Error('Invalid JID provided to addContact');
+        if (attributes.groups) attributes = { ...attributes, groups: [...new Set(attributes.groups)] };
 
         await api.waitUntil('rosterContactsFetched');
 
+        const existing = this.get(Strophe.getBareJidFromJid(jid).toLowerCase());
+        if (existing) return await this.#completeContact(existing, attributes, persist, subscribe, message);
+
         if (persist) {
-            try {
-                await this.sendContactAddIQ(attributes);
-            } catch (e) {
-                log.error(e);
-                const { __ } = _converse;
-                alert(__('Sorry, an error occurred while trying to add %1$s as a contact.', name || jid));
-                throw e;
-            }
+            await this.sendContactAddIQ(attributes);
         }
 
         const contact = await this.create(
@@ -222,6 +233,37 @@ class RosterContacts extends Collection {
 
         if (contact && subscribe) contact.subscribeToPresence(message);
 
+        return contact;
+    }
+
+    /**
+     * @param {RosterContact} contact
+     * @param {import('./types').RosterContactAttributes} attributes
+     * @param {boolean} persist
+     * @param {boolean} subscribe
+     * @param {string} message
+     * @returns {Promise<RosterContact>}
+     */
+    async #completeContact(contact, attributes, persist, subscribe, message) {
+        if (!persist) return contact;
+
+        const nickname = attributes.name || contact.get('nickname');
+        const groups = attributes.groups ?? contact.get('groups') ?? [];
+        if (contact.isOnServerRoster()) {
+            if (contact.differsFrom(attributes)) {
+                await this.sendContactAddIQ({ jid: contact.get('jid'), name: nickname, groups });
+                contact.save({ nickname, groups });
+            }
+            const subscribed = ['to', 'both'].includes(contact.get('subscription'));
+            if (subscribe && !subscribed && contact.get('ask') !== 'subscribe') contact.subscribeToPresence(message);
+            return contact;
+        }
+        // Read before the roster push that answers the roster set clears it.
+        const asked = contact.get('requesting');
+        await this.sendContactAddIQ({ jid: contact.get('jid'), name: nickname, groups });
+        contact.save({ nickname, groups, subscription: 'none' });
+        if (asked) contact.authorize();
+        if (subscribe) contact.subscribeToPresence(message);
         return contact;
     }
 
@@ -378,33 +420,55 @@ class RosterContacts extends Collection {
         ];
 
         if (contact) {
-            // We only find out about requesting contacts via the
-            // presence handler, so if we receive a contact
-            // here, we know they aren't requesting anymore.
-            contact.save({ subscription, ask, nickname, groups, 'requesting': null });
+            // A pending request is only answered once we share our presence with them.
+            const requesting = ['from', 'both'].includes(subscription) ? null : contact.get('requesting');
+            const request_message = requesting ? contact.get('request_message') : null;
+            contact.save({ subscription, ask, nickname, groups, requesting, request_message });
         } else {
             this.create({ nickname, ask, groups, jid, subscription }, { sort: false });
         }
     }
 
     /**
+     * Mark someone as asking to see our presence. Someone not on the roster
+     * is added locally only, without a subscription, as the server's roster
+     * doesn't hold them.
      * @param {import('./types').PresenceAttributes} attrs
      */
-    createRequestingContact(attrs) {
-        const user_data = {
-            jid: attrs.bare_jid,
-            subscription: 'none',
-            ask: null,
-            requesting: true,
-            nickname: attrs.nickname,
-        };
+    addContactRequest(attrs) {
+        const request_message = attrs.status ?? null;
+        let contact = this.get(attrs.bare_jid);
+        if (contact) {
+            contact.save({ requesting: true, request_message });
+        } else {
+            const user_data = {
+                jid: attrs.bare_jid,
+                ask: null,
+                requesting: true,
+                nickname: attrs.nickname,
+                request_message,
+            };
+            contact = /** @type {RosterContact} */ (this.create(user_data));
+        }
         /**
          * Triggered when someone has requested to subscribe to your presence (i.e. to be your contact).
          * @event _converse#contactRequest
          * @type {RosterContact}
          * @example _converse.api.listen.on('contactRequest', contact => { ... });
          */
-        api.trigger('contactRequest', this.create(user_data));
+        api.trigger('contactRequest', contact);
+    }
+
+    /**
+     * Someone withdrew a request we hadn't answered.
+     * @param {RosterContact} contact
+     */
+    cancelContactRequest(contact) {
+        if (contact.isUnsaved() && !_converse.state.chatboxes?.get(contact.get('jid'))) {
+            contact.destroy();
+        } else {
+            contact.save({ requesting: false, request_message: null });
+        }
     }
 
     /**
@@ -418,6 +482,7 @@ class RosterContacts extends Collection {
         if (!api.settings.get('allow_contact_requests')) {
             const { __ } = _converse;
             rejectPresenceSubscription(from, __('This client does not allow presence subscriptions'));
+            return;
         }
         if (api.settings.get('auto_subscribe')) {
             if (!contact || contact.get('subscription') !== 'to') {
@@ -425,16 +490,16 @@ class RosterContacts extends Collection {
             } else {
                 contact.authorize();
             }
+        } else if (contact?.get('requesting')) {
+            // Already asked: the server redelivers a pending request at every login.
+            return;
+        } else if (
+            contact &&
+            (['to', 'from', 'both'].includes(contact.get('subscription')) || contact.get('ask') === 'subscribe')
+        ) {
+            contact.authorize();
         } else {
-            if (contact) {
-                if (contact.get('subscription') !== 'none') {
-                    contact.authorize();
-                } else if (contact.get('ask') === 'subscribe') {
-                    contact.authorize();
-                }
-            } else {
-                this.createRequestingContact(attrs);
-            }
+            this.addContactRequest(attrs);
         }
     }
 
@@ -498,6 +563,7 @@ class RosterContacts extends Collection {
         } else if (presence_type === 'unsubscribed' && contact) {
             contact.ackUnsubscribe();
         } else if (presence_type === 'unsubscribe') {
+            if (contact?.get('requesting')) this.cancelContactRequest(contact);
             return;
         } else if (presence_type === 'subscribe') {
             this.handleIncomingSubscription(attrs);

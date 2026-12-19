@@ -382,4 +382,178 @@ describe("A contact's cached presence", function () {
             expect(await api.presences.get('stranger@montague.lit')).toBeUndefined();
         }),
     );
+
+    it(
+        'does not initialize the roster after logout interrupts the presence cache read',
+        mock.initConverse(converse, [], { auto_login: false }, async (_converse) => {
+            const { api, state } = _converse;
+            const read_presences = Promise.withResolvers();
+            const fetch_presences = vi
+                .spyOn(_converse.exports.Presences.prototype, 'fetch')
+                .mockImplementation(({ success }) => {
+                    read_presences.promise.then(success);
+                });
+            const initialized = vi.fn();
+            api.listen.on('presencesInitialized', initialized);
+
+            await api.user.login('romeo@montague.lit/orchard', 'secret');
+            await u.waitUntil(() => fetch_presences.mock.calls.length);
+            const { presences } = state;
+            await api.user.logout();
+            read_presences.resolve();
+            await presences.initialized;
+            await new Promise((resolve) => setTimeout(resolve, 0));
+
+            expect(initialized).not.toHaveBeenCalled();
+            expect(state.roster).toBeUndefined();
+        }),
+    );
+
+    it(
+        'goes offline on reconnecting, and is updated by the presences that follow',
+        mock.initConverse(converse, [], {}, async (_converse) => {
+            const { api } = _converse;
+            await mock.waitForRoster(_converse, 'current', 1);
+            const contact_jid = mock.cur_names[0].replace(/ /g, '.').toLowerCase() + '@montague.lit';
+            const contact = await api.contacts.get(contact_jid);
+            const chat = await api.chats.open(contact_jid);
+            const receivePresence = (show) =>
+                api.connection.get()._dataRecv(
+                    mock.createRequest(
+                        _converse,
+                        stx`<presence xmlns="jabber:client" to="romeo@montague.lit/orchard" from="${contact_jid}/phone">
+                                <show>${show}</show>
+                            </presence>`,
+                    ),
+                );
+            receivePresence('away');
+            await u.waitUntil(() => contact.getStatus() === 'away');
+
+            const ready = new Promise((resolve) => api.listen.once('rosterReadyAfterReconnection', resolve));
+            await api.connection.reconnect();
+            await ready;
+            expect(contact.getStatus()).toBe('offline');
+
+            receivePresence('dnd');
+            await u.waitUntil(() => contact.getStatus() === 'dnd');
+            expect(_converse.state.presences.get(contact_jid)).toBe(contact.presence);
+            expect(_converse.state.presences.get(contact_jid)).toBe(chat.presence);
+        }),
+    );
+
+    it(
+        'is updated by a presence that arrives while reconnecting, even if another reset fails',
+        mock.initConverse(converse, [], {}, async (_converse) => {
+            const { api } = _converse;
+            await mock.waitForRoster(_converse, 'current', 2);
+            const contact_jid = mock.cur_names[0].replace(/ /g, '.').toLowerCase() + '@montague.lit';
+            const contact = await api.contacts.get(contact_jid);
+            const other_contact = _converse.state.roster.find((c) => c !== contact);
+            vi.spyOn(other_contact.presence.resources, 'clearStore').mockRejectedValue(new Error('Storage failed'));
+            const finish_reset = Promise.withResolvers();
+            const resources = contact.presence.resources;
+            const clearStore = resources.clearStore.bind(resources);
+            const clear = vi.spyOn(resources, 'clearStore').mockImplementation(async () => {
+                await finish_reset.promise;
+                return clearStore();
+            });
+            const receivePresence = (show) =>
+                api.connection.get()._dataRecv(
+                    mock.createRequest(
+                        _converse,
+                        stx`<presence xmlns="jabber:client" to="romeo@montague.lit/orchard" from="${contact_jid}/phone">
+                                <show>${show}</show>
+                            </presence>`,
+                    ),
+                );
+            receivePresence('away');
+            await u.waitUntil(() => contact.getStatus() === 'away');
+
+            // Arrives while the cached presences are still being set offline
+            api.listen.once('reconnected', () => receivePresence('dnd'));
+            const ready = new Promise((resolve) => api.listen.once('rosterReadyAfterReconnection', resolve));
+            await api.connection.reconnect();
+            await u.waitUntil(() => clear.mock.calls.length);
+            const status_during_reset = contact.getStatus();
+            finish_reset.resolve();
+            expect(status_during_reset).toBe('away');
+            await ready;
+            await u.waitUntil(() => contact.getStatus() === 'dnd');
+        }),
+    );
+});
+
+describe('A subscription request', function () {
+    it(
+        'from a contact at subscription "none" asks the user once, and keeps them when declined',
+        mock.initConverse(converse, [], {}, async (_converse) => {
+            const { api } = _converse;
+            await mock.waitForRoster(_converse, 'current', 0);
+
+            const jid = 'bob@example.org';
+            const pushItem = (name) =>
+                api.connection.get()._dataRecv(
+                    mock.createRequest(
+                        _converse,
+                        stx`<iq type="set" to="${_converse.session.get('jid')}" id="${u.getUniqueId()}" xmlns="jabber:client">
+                            <query xmlns="jabber:iq:roster"><item jid="${jid}" name="${name}" subscription="none"/></query>
+                        </iq>`,
+                    ),
+                );
+            pushItem('Bob');
+            const contact = await u.waitUntil(() => _converse.state.roster.get(jid));
+
+            const requested = vi.fn();
+            api.listen.on('contactRequest', requested);
+            const sent = spyOn(api.connection.get(), 'send').and.callThrough();
+            const subscribe = stx`<presence xmlns="jabber:client" from="${jid}" to="${_converse.bare_jid}" type="subscribe"/>`;
+            api.connection.get()._dataRecv(mock.createRequest(_converse, subscribe));
+            await u.waitUntil(() => contact.get('requesting') === true);
+            expect(requested).toHaveBeenCalledWith(contact);
+
+            // The server redelivers it at login, and a push from another device renames the contact
+            api.connection.get()._dataRecv(mock.createRequest(_converse, subscribe));
+            pushItem('Bobby');
+            await u.waitUntil(() => contact.get('nickname') === 'Bobby');
+            expect(contact.get('requesting')).toBe(true);
+            expect(requested).toHaveBeenCalledOnce();
+            expect(sent.calls.all().some(({ args: [s] }) => s?.getAttribute?.('type') === 'subscribed')).toBe(false);
+
+            // Declined, they stay on the roster held by the server
+            contact.deny();
+            expect(_converse.state.roster.get(jid)).toBe(contact);
+        }),
+    );
+
+    it(
+        'from someone we only chatted with asks the user, survives closing the chat, and can be withdrawn',
+        mock.initConverse(converse, [], {}, async (_converse) => {
+            const { api } = _converse;
+            await mock.waitForRoster(_converse, 'current', 0);
+
+            const jid = 'mallory@example.org';
+            // As for a chat with someone not on the roster
+            const contact = await new Promise((success) => _converse.state.roster.create({ jid }, { success }));
+
+            const sent = spyOn(api.connection.get(), 'send').and.callThrough();
+            const receive = (type) =>
+                api.connection
+                    .get()
+                    ._dataRecv(
+                        mock.createRequest(
+                            _converse,
+                            stx`<presence xmlns="jabber:client" from="${jid}" to="${_converse.bare_jid}" type="${type}"/>`,
+                        ),
+                    );
+            receive('subscribe');
+            await u.waitUntil(() => contact.get('requesting') === true);
+            expect(sent.calls.all().some(({ args: [s] }) => s?.getAttribute?.('type') === 'subscribed')).toBe(false);
+
+            api.trigger('chatBoxClosed', contact);
+            expect(_converse.state.roster.get(jid)).toBe(contact);
+
+            receive('unsubscribe');
+            await u.waitUntil(() => !_converse.state.roster.get(jid));
+        }),
+    );
 });

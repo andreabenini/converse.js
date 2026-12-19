@@ -1,5 +1,4 @@
 import log from '@converse/log';
-import sizzle from '#sizzle';
 import _converse from '../_converse.js';
 import { ANONYMOUS, ANONYMOUS_RESET, BOSH_WAIT, LOGOUT } from '../../shared/constants.js';
 import { CONNECTION_STATUS } from '../constants.js';
@@ -7,9 +6,12 @@ import { MemoryStorageBackend, Strophe } from 'strophe.js';
 import { clearSession, endSession, isResumable, tearDown } from '../../utils/session.js';
 import { setUserJID } from '../../utils/init.js';
 import { rememberSession } from '../../utils/remembered-session.js';
+import { fetchConnectionMethods } from './utils.js';
 
 const RETRY_BASE_DELAY = 3000;
 const RETRY_MAX_DELAY = 60000;
+// The condition a connection attempt fails with when it didn't finish within `connect_timeout`.
+const CONNECT_TIMEOUT = 'connect-timeout';
 
 /**
  * Whether an authentication failure means that the server rejected the
@@ -51,6 +53,9 @@ export class Connection extends /** @type {import('../types').StropheConnectionC
     #credentials_rejected = false;
     // Set while an attempt that `retry()` started is underway.
     #retrying = false;
+    // Gives up on the attempt that's underway once `connect_timeout` has passed.
+    /** @type {ReturnType<typeof setTimeout>|null} */
+    #attempt_timer = null;
 
     /**
      * @param {string} service - The BOSH or WebSocket service URL.
@@ -149,16 +154,65 @@ export class Connection extends /** @type {import('../types').StropheConnectionC
         if (attempting) {
             // An attempt that's underway hasn't failed, so there's no
             // disconnect pending that would tear down one started straight
-            // away. It's dropped first, so that nothing of it carries over:
-            // its socket or BOSH requests, and its handlers, such as those of
-            // its SASL exchange. Strophe isn't asked to disconnect, since it
-            // would report that as a failed attempt.
-            this._proto._abortAllRequests();
-            this._proto._doDisconnect();
-            this.reset();
+            // away. It's dropped first.
+            this.#abortAttempt();
             return this.reconnect();
         }
         return this.requestReconnect({ explicit: true });
+    }
+
+    /**
+     * Drops the attempt that's underway, so that nothing of it carries over:
+     * its socket or BOSH requests, and its handlers, such as those of its
+     * SASL exchange. Strophe isn't asked to disconnect, since it would report
+     * that as a failed attempt.
+     */
+    #abortAttempt() {
+        this.#clearAttemptTimer();
+        this._proto._abortAllRequests();
+        this._proto._doDisconnect();
+        this.reset();
+    }
+
+    /**
+     * Times each attempt that Strophe reports on, so that one the server never
+     * answers, for example while it restarts, doesn't wait forever: Strophe
+     * has no timeout for opening a connection or logging in. Strophe reports
+     * an attempt as connecting once, when it starts, and it lasts through
+     * authenticating and binding a resource, until it connects or fails.
+     * @param {number} status
+     */
+    #timeAttempt(status) {
+        const { CONNECTING, AUTHENTICATING, BINDREQUIRED } = Strophe.Status;
+        if (status === CONNECTING) {
+            this.#startAttemptTimer();
+        } else if (status !== AUTHENTICATING && status !== BINDREQUIRED) {
+            this.#clearAttemptTimer();
+        }
+    }
+
+    #startAttemptTimer() {
+        this.#clearAttemptTimer();
+        const timeout = _converse.api.settings.get('connect_timeout');
+        if (!timeout) return;
+        this.#attempt_timer = setTimeout(() => {
+            this.#attempt_timer = null;
+            // Given up on, or a new attempt is getting ready that will be timed
+            // itself, or another connection has replaced this one, for example
+            // to log in to another domain.
+            if (this.#finished || this.#preparing || _converse.api.connection.get() !== this) return;
+            log.warn(`Gave up on a connection attempt that didn't finish within ${timeout} ms`);
+            this.#abortAttempt();
+            // Reported as Strophe reports an attempt that fails, so that it's
+            // retried, or given up on, in the same way.
+            this.onConnectStatusChanged(Strophe.Status.CONNFAIL, CONNECT_TIMEOUT);
+            this.onConnectStatusChanged(Strophe.Status.DISCONNECTED, CONNECT_TIMEOUT);
+        }, timeout);
+    }
+
+    #clearAttemptTimer() {
+        if (this.#attempt_timer !== null) clearTimeout(this.#attempt_timer);
+        this.#attempt_timer = null;
     }
 
     /**
@@ -218,28 +272,6 @@ export class Connection extends /** @type {import('../types').StropheConnectionC
         super.bind();
     }
 
-    async onDomainDiscovered(response) {
-        const { api } = _converse;
-        const text = await response.text();
-        const xrd = new DOMParser().parseFromString(text, 'text/xml').firstElementChild;
-        if (xrd.nodeName != 'XRD' || xrd.namespaceURI != 'http://docs.oasis-open.org/ns/xri/xrd-1.0') {
-            return log.info('Could not discover XEP-0156 connection methods');
-        }
-        const bosh_links = sizzle(`Link[rel="urn:xmpp:alt-connections:xbosh"]`, xrd);
-        const ws_links = sizzle(`Link[rel="urn:xmpp:alt-connections:websocket"]`, xrd);
-        const bosh_methods = bosh_links.map((el) => el.getAttribute('href')).filter((uri) => uri.startsWith('https:'));
-        const ws_methods = ws_links.map((el) => el.getAttribute('href')).filter((uri) => uri.startsWith('wss:'));
-        if (bosh_methods.length === 0 && ws_methods.length === 0) {
-            log.info('Neither BOSH nor WebSocket connection methods have been specified with XEP-0156.');
-        } else {
-            // TODO: support multiple endpoints
-            api.settings.set('websocket_url', ws_methods.pop());
-            api.settings.set('bosh_service_url', bosh_methods.pop());
-            this.service = api.settings.get('websocket_url') || api.settings.get('bosh_service_url');
-            this.setProtocol();
-        }
-    }
-
     /**
      * Adds support for XEP-0156 by querying the XMPP server for alternate
      * connection methods. This allows users to use the websocket or BOSH
@@ -249,27 +281,15 @@ export class Connection extends /** @type {import('../types').StropheConnectionC
      * @param {string} domain
      */
     async discoverConnectionMethods(domain) {
-        // Use XEP-0156 to check whether this host advertises websocket or BOSH connection methods.
-        const options = {
-            mode: /** @type {RequestMode} */ ('cors'),
-            headers: {
-                Accept: 'application/xrd+xml, text/xml',
-            },
-        };
-        const url = `https://${domain}/.well-known/host-meta`;
-        let response;
-        try {
-            response = await fetch(url, options);
-        } catch (e) {
-            log.info(`Failed to discover alternative connection methods at ${url}`);
-            log.error(e);
-            return;
-        }
-        if (response.status >= 200 && response.status < 400) {
-            await this.onDomainDiscovered(response);
-        } else {
-            log.info('Could not discover XEP-0156 connection methods');
-        }
+        const { api } = _converse;
+        const { websocket, bosh } = await fetchConnectionMethods(domain);
+        if (websocket.length === 0 && bosh.length === 0) return;
+
+        // TODO: support multiple endpoints
+        api.settings.set('websocket_url', websocket.pop());
+        api.settings.set('bosh_service_url', bosh.pop());
+        this.service = api.settings.get('websocket_url') || api.settings.get('bosh_service_url');
+        this.setProtocol();
     }
 
     /**
@@ -488,6 +508,7 @@ export class Connection extends /** @type {import('../types').StropheConnectionC
     async finishDisconnection() {
         this.#finished = true;
         this.#cancelScheduledReconnect();
+        this.#clearAttemptTimer();
         this.setConnectionStatus(Strophe.Status.DISCONNECTED, this.disconnection_reason);
         const { api } = _converse;
         // Properly tear down the session so that it's possible to manually connect again.
@@ -611,6 +632,7 @@ export class Connection extends /** @type {import('../types').StropheConnectionC
         // on it, which would overwrite the reason it ended with.
         if (this.#finished) return;
 
+        this.#timeAttempt(status);
         const { __ } = _converse;
         log.debug(`Status changed to: ${CONNECTION_STATUS[status]}`);
         if (status === Strophe.Status.ATTACHFAIL) {
@@ -661,6 +683,8 @@ export class Connection extends /** @type {import('../types').StropheConnectionC
                     'We could not connect to %1$s, is your XMPP address correct?',
                     Strophe.getDomainFromJid(this.jid),
                 );
+            } else if (condition === CONNECT_TIMEOUT) {
+                feedback = __('The chat server did not answer in time');
             } else if (condition === 'policy-violation') {
                 feedback = __('The XMPP server rejected the connection because of a policy violation');
             } else if (condition !== undefined && condition === Strophe?.ErrorCondition?.NO_AUTH_MECH) {

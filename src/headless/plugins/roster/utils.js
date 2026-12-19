@@ -10,6 +10,8 @@ import { RosterFilter } from '../../plugins/roster/filter.js';
 import { initStorage } from '../../utils/storage.js';
 import { isResumed, shouldClearCache } from '../../utils/session.js';
 import { parsePresence } from './parsers.js';
+import { parseErrorStanza } from '../../shared/parsers.js';
+import { TimeoutError } from '../../shared/errors.js';
 
 const { stx } = converse.env;
 
@@ -109,14 +111,16 @@ async function populateRoster(ignore_cache = false, loaded = false) {
         connection.send_initial_presence = true;
     }
     const roster = /** @type {RosterContacts} */ (_converse.state.roster);
+    const session = _converse.session;
+    // Loading it from the cache before connecting may have announced it already.
+    const announced = loaded && _converse.promises['rosterContactsFetched'].isResolved;
     try {
-        // Loading it from the cache before connecting may have announced it already.
-        const announced = loaded && _converse.promises['rosterContactsFetched'].isResolved;
         await roster.fetchRosterContacts(!loaded);
-        if (!announced) api.trigger('rosterContactsFetched', roster);
     } catch (reason) {
         log.error(reason);
     } finally {
+        // Consumers can use whatever contacts are available if the fetch failed.
+        if (!announced && session === _converse.session) api.trigger('rosterContactsFetched', roster);
         if (connection.send_initial_presence) {
             api.user.presence.send();
             // The profile may already be gone if the session was cleared while
@@ -128,12 +132,21 @@ async function populateRoster(ignore_cache = false, loaded = false) {
 
 let presence_ref;
 
-function registerPresenceHandler() {
+/** Settles once the presences have been set offline for a new stream. */
+let presences_reset = Promise.resolve();
+
+/**
+ * Registered as soon as we're connected, so that no presence is dropped while
+ * the cached presences are read, or while they're reset on reconnecting.
+ */
+export function registerPresenceHandler() {
     unregisterPresenceHandler();
     const connection = api.connection.get();
     presence_ref = connection.addHandler(
         /** @param {Element} presence */
         async (presence) => {
+            await api.waitUntil('presencesInitialized');
+            await presences_reset;
             const attrs = await parsePresence(presence);
 
             const roster = /** @type {RosterContacts} */ (_converse.state.roster);
@@ -156,6 +169,18 @@ export function unregisterPresenceHandler() {
 
 async function clearPresences() {
     await _converse.state.presences?.clearStore();
+}
+
+/**
+ * Sets every presence offline, keeping them in their collection, since
+ * contacts and chats hold on to theirs.
+ */
+async function resetPresences() {
+    const presences = _converse.state.presences?.models ?? [];
+    const results = await Promise.allSettled(presences.map((p) => p.reset()));
+    for (const result of results) {
+        if (result.status === 'rejected') log.error(result.reason);
+    }
 }
 
 /**
@@ -195,7 +220,6 @@ export function onPresencesInitialized(reconnecting) {
 
     const roster = /** @type {RosterContacts} */ (_converse.state.roster);
     roster.onConnected();
-    registerPresenceHandler();
     populateRoster(!api.connection.get().restored, loaded);
 }
 
@@ -204,14 +228,23 @@ export function onPresencesInitialized(reconnecting) {
  * @param { Boolean } reconnecting
  */
 export async function onStatusInitialized(reconnecting) {
+    const session = _converse.session;
     if (reconnecting) {
         // When reconnecting and not resuming a previous session,
         // we clear all cached presence data, since it might be stale
         // and we'll receive new presence updates
-        if (!api.connection.get().hasResumed()) await clearPresences();
+        if (!api.connection.get().hasResumed()) {
+            presences_reset = resetPresences();
+            await presences_reset;
+        }
     } else {
-        Object.assign(_converse.state, { presences: new _converse.exports.Presences() });
+        const presences = new _converse.exports.Presences();
+        Object.assign(_converse.state, { presences });
+        // Contacts and chats take their presence from the collection once
+        // it's announced. The cache read would remove those it doesn't hold.
+        await presences.initialized;
     }
+    if (session !== _converse.session) return;
     /**
      * Triggered once the _converse.Presences collection has been
      * initialized and its cached data fetched.
@@ -258,4 +291,16 @@ export function rejectPresenceSubscription(jid, message) {
 export function isUnsavedContact(contact) {
     const is_self = _converse.session.get('bare_jid') === contact.get('jid');
     return !is_self && !contact.get('subscription');
+}
+
+/**
+ * What a rejected roster IQ was rejected with, as an Error whose message is
+ * the server's error condition, such as `item-not-found`.
+ * @param {unknown} e - The error stanza, an Error, or null if the server
+ *  didn't answer in time
+ * @returns {Promise<Error>}
+ */
+export async function toRosterError(e) {
+    if (e === null) return new TimeoutError('The server did not answer in time');
+    return (await parseErrorStanza(/** @type {Element|Error} */ (e))) ?? new Error('The server answered with an error');
 }

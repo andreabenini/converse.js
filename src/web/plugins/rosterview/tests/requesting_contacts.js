@@ -176,6 +176,17 @@ describe('Requesting Contacts', function () {
                     </iq>`,
             );
 
+            // The server pushes the new item before it answers (RFC 6121, 2.3.2).
+            const push = stx`
+                <iq to="${api.connection.get().jid}" type="set" id="push-1" xmlns="jabber:client">
+                    <query xmlns="jabber:iq:roster">
+                        <item jid="${contact.get('jid')}" subscription="none" name="Escalus, prince of Verona">
+                            <group>Princes</group>
+                            <group>Veronese</group>
+                        </item>
+                    </query>
+                </iq>`;
+            api.connection.get()._dataRecv(mock.createRequest(_converse, push));
             const result = stx`
                 <iq to="${api.connection.get().jid}" type="result" id="${stanza.getAttribute('id')}" xmlns="jabber:client"/>`;
             api.connection.get()._dataRecv(mock.createRequest(_converse, result));
@@ -189,6 +200,9 @@ describe('Requesting Contacts', function () {
 
             await u.waitUntil(() => contact.authorize.calls.count());
             expect(contact.authorize).toHaveBeenCalled();
+            // And we ask to see theirs in return.
+            await u.waitUntil(() => sent_stanzas.some((s) => s.matches('presence[type="subscribe"]')));
+            await u.waitUntil(() => contact.get('groups')?.length);
             expect(contact.get('groups')).toEqual(['Princes', 'Veronese']);
         }),
     );
@@ -220,6 +234,36 @@ describe('Requesting Contacts', function () {
             await u.waitUntil(() => contact.unauthorize.calls.count());
             // There should now be one less contact
             expect(_converse.roster.length).toEqual(mock.req_names.length - 1);
+        }),
+    );
+
+    it(
+        'on the roster keep their name and groups when accepted',
+        mock.initConverse(converse, [], {}, async function (_converse) {
+            await mock.waitUntilDiscoConfirmed(_converse, _converse.domain, [{ category: 'server', type: 'IM' }]);
+            await mock.waitForRoster(_converse, 'current', 0);
+            await mock.openControlBox(_converse);
+            const { api, roster } = _converse;
+            await new Promise((success) =>
+                roster.create(
+                    {
+                        jid: 'bob@example.org',
+                        nickname: 'Bob',
+                        groups: ['Colleagues'],
+                        subscription: 'none',
+                        requesting: true,
+                    },
+                    { success },
+                ),
+            );
+            const rosterview = document.querySelector('converse-roster');
+            await u.waitUntil(() => rosterview.querySelector('.accept-xmpp-request'));
+
+            rosterview.querySelector('.accept-xmpp-request').click();
+            const modal = api.modal.get('converse-accept-contact-request-modal');
+            await u.waitUntil(() => u.isVisible(modal), 1000);
+            expect(modal.querySelector('input[name="name"]').value).toBe('Bob');
+            await u.waitUntil(() => modal.querySelector('input[name="groups"]')?.value === 'Colleagues');
         }),
     );
 

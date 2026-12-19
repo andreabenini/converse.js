@@ -517,6 +517,13 @@ Converse caches the disco#info it has verified for a given capabilities hash, so
 
 Once the cache grows past this size, the least-recently-used entries are evicted (they're cheap to re-fetch). Set to `0` to disable pruning and keep an unbounded cache.
 
+### caps_node
+
+- Default: `'https://conversejs.org'`
+- Type: String
+
+The URI that identifies this client in the `node` of its [XEP-0115](https://xmpp.org/extensions/xep-0115.html) entity capabilities. An app built on Converse can set it to its own website.
+
 ### clear_cache_on_logout
 
 - Default: `false`
@@ -557,6 +564,20 @@ When desktop notifications are turned on (see [show_desktop_notifications](#show
 
 Receiving constant notifications that a user's client is connecting and disconnecting is annoying, so this option allows you to ignore those JIDs.
 
+### client_name
+
+- Default: `'Converse'`
+- Type: String
+
+The name of this client in its [XEP-0030](https://xmpp.org/extensions/xep-0030.html) service discovery identity, which other clients may show.
+
+### client_type
+
+- Default: `'web'`
+- Type: String
+
+The type of this client in its service discovery identity, from the [registered client types](https://xmpp.org/registrar/disco-categories.html#client), such as `pc`, `phone` or `web`.
+
 ### confirm_external_links
 
 - Default: `true`
@@ -566,6 +587,14 @@ When a link in a chat message leads to a web page outside of Converse, ask the u
 Links that Converse handles itself, such as `xmpp:` URIs and invitation links that open a chat or groupchat, and links to the page Converse runs on, are followed without asking. So are links that open another app rather than a web page, such as `mailto:` links.
 
 A confirmed link opens in a new tab. A shift-click opens it in a new window, but a Ctrl- or Cmd-click opens it in the foreground rather than in a background tab.
+
+### connect_timeout
+
+- Default: `30000`
+
+How many milliseconds a connection attempt may take, from opening the connection until logged in, before Converse gives up on it. It's then retried as a failed attempt would be (see [auto_reconnect](#auto_reconnect)). A server that's starting up, or a network that drops packets, can take a connection and never answer it, and without a timeout the attempt would wait forever. Looking up the server's connection methods beforehand (see [discover_connection_methods](#discover_connection_methods)) has a timeout of the same length, so an attempt can take up to twice this long before it's retried.
+
+Set it to `0` to wait for as long as it takes.
 
 ### connection_options
 
@@ -1553,6 +1582,13 @@ See:
 This setting, together with the three allowed domain settings above, obsolete the `show_images_inline`, `embed_audio` and `embed_videos` settings.
 
 :::
+
+### resource_prefix
+
+- Default: `'converse.js-'`
+- Type: String
+
+The start of the resource that Converse generates when the JID it logs in with has none. A random number follows it.
 
 ### retry_initial_connection
 

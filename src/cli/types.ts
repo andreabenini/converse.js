@@ -34,9 +34,14 @@ export type Options = {
     file?: string; // A JSON file with a room's settings and affiliations, or "-" for stdin
     set?: string[]; // Room settings, each as name=value
     member?: string[]; // JIDs to make members of a room
+    name?: string; // The name to give a contact on the roster
+    group?: string[]; // Roster groups to put a contact in
+    approve?: boolean; // Let a contact see our presence before they ask
     unban?: string[]; // JIDs whose ban in a room is to be lifted
     'dry-run'?: boolean; // Say what would change, and change nothing
     create?: boolean; // Create a room that a join finds missing, without asking
+    'websocket-url'?: string; // The websocket URL to register an account through
+    token?: string; // An invite token to register an account with (XEP-0445)
 };
 
 export type Context = IO & {

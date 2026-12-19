@@ -33,7 +33,7 @@ export function isDomainAllowed(url, setting) {
 /**
  * Accepts a {@link MediaURLData} object and then checks whether its domain is
  * allowed for rendering in the chat.
- * @param {import('@converse/headless').MediaURLMetadata} o
+ * @param {{ url: string, is_audio?: boolean, is_image?: boolean, is_video?: boolean }} o
  * @returns {boolean}
  */
 export function isMediaURLDomainAllowed(o) {
@@ -47,35 +47,72 @@ export function isMediaURLDomainAllowed(o) {
 /**
  * Given a url, check whether the protocol being used is allowed for rendering
  * the media in the chat (as opposed to just rendering a URL hyperlink).
+ * A URL that can't be parsed (such as a relative one) is not allowed.
+ * On an https page an `http:` URL is allowed, since it's embedded from
+ * {@link getMediaEmbedURL}, which upgrades it to https.
  * @param {string} url
+ * @param {string} [page_protocol] - The page's protocol, for tests.
  * @returns {boolean}
  */
-function isAllowedProtocolForMedia(url) {
-    const { protocol } = window.location;
-    if (['chrome-extension:', 'file:'].includes(protocol)) {
+export function isAllowedProtocolForMedia(url, page_protocol = window.location.protocol) {
+    let uri;
+    try {
+        uri = u.getURL(url);
+    } catch {
+        return false;
+    }
+    if (['chrome-extension:', 'file:', 'http:'].includes(page_protocol)) {
         return true;
     }
-    const uri = u.getURL(url);
-    return (
-        protocol === 'http:' || (protocol === 'https:' && ['https:', 'aesgcm:'].includes(uri.protocol.toLowerCase()))
-    );
+    return page_protocol === 'https:' && ['https:', 'http:', 'aesgcm:'].includes(uri.protocol.toLowerCase());
+}
+
+/**
+ * The URL to load embedded media from. On an https page, an `http:` URL is
+ * upgraded to https: browsers would upgrade the request or block it anyway,
+ * and `fetch()` (used for GIFs and WebP) is blocked outright. Links to the
+ * media keep the original URL.
+ * @param {string} url
+ * @param {string} [page_protocol] - The page's protocol, for tests.
+ * @returns {string}
+ */
+export function getMediaEmbedURL(url, page_protocol = window.location.protocol) {
+    if (page_protocol !== 'https:' || !/^http:/i.test(url)) return url;
+
+    return url.replace(/^http:/i, 'https:');
 }
 
 /**
  * @param {string} url_text
  * @param {"audio"|"image"|"video"} type
+ * @param {boolean} [override] - `false` never renders the media. `true`
+ *  ignores the `render_media` setting (as when the user asks to show the
+ *  media), but the `allowed_*_domains` settings and the URL scheme still apply.
  */
-export function shouldRenderMediaFromURL(url_text, type) {
-    if (!isAllowedProtocolForMedia(url_text)) {
+export function shouldRenderMediaFromURL(url_text, type, override) {
+    if (override === false || !isAllowedProtocolForMedia(url_text)) {
         return false;
     }
+    if (!isDomainAllowed(url_text, `allowed_${type}_domains`)) {
+        return false;
+    }
+    if (override === true) {
+        return true;
+    }
     const may_render = api.settings.get('render_media');
-    const is_domain_allowed = isDomainAllowed(url_text, `allowed_${type}_domains`);
+    return Array.isArray(may_render) ? isDomainWhitelisted(may_render, url_text) : !!may_render;
+}
 
-    if (Array.isArray(may_render)) {
-        return is_domain_allowed && isDomainWhitelisted(may_render, url_text);
-    } else {
-        return is_domain_allowed && may_render;
+/**
+ * Whether a media URL may be used as a link's `href`.
+ * @param {string} url
+ * @returns {boolean}
+ */
+export function isSafeMediaHref(url) {
+    try {
+        return ['http:', 'https:', 'blob:'].includes(u.getURL(url).protocol);
+    } catch {
+        return false;
     }
 }
 

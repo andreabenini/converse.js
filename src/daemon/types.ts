@@ -50,6 +50,29 @@ export type ConnectOptions = {
     env?: NodeJS.ProcessEnv;
 };
 
+// What `conversed --register` is asked to register, on its stdin.
+export type RegisterRequest = {
+    jid: string; // The bare JID
+    config_path?: string; // The account's config file, whose password is used if it has one
+    websocket_url?: string; // Without it, XEP-0156 discovery on the JID's domain
+    token?: string; // An invite token (XEP-0445)
+};
+
+// What `conversed --register` prints on its stdout, as one line of JSON.
+export type RegisterResult = {
+    jid: string;
+    generated: boolean; // Whether the password was made up, and stored in the keyring
+};
+
+// How `conversed --register` reports a failure, as one line of JSON on its stdout.
+export type RegisterFailure = {
+    error: {
+        condition: import('@converse/headless').RegistrationCondition | 'error';
+        message: string;
+        fields?: string[]; // For "fields-required", those the server wants
+    };
+};
+
 /**
  * How the account acts. "owner_only": restricted sends are drafts for the owner,
  * and direct only to the owner. "bot": restricted sends also go out directly to
@@ -88,6 +111,7 @@ export type Config = {
     websocket_url?: string;
     resource: string;
     consumer: string; // The name a full access client goes by unless it gives another, and every restricted client's
+    nick: string; // The nickname in rooms: the consumer, or in "as_user" mode the JID's local part
     access: Access; // The level the CLI connects at
     mode: Mode; // How the account acts, see Mode
     // Whether the owner may send a failed send again in the clear. Off unless the config says so.
@@ -508,6 +532,8 @@ export type ContactSummary = {
     jid: string; // Bare JID
     name: string | null; // The roster nickname, or the vCard name. Set by the contact, so untrusted
     presence: string; // "online", "chat", "away", "xa", "dnd" or "offline", from the contact's best resource
+    requesting: boolean; // They asked to see our presence, and haven't been answered
+    request_message: string | null; // The note they sent with that request. Untrusted
 };
 
 /**

@@ -34,6 +34,9 @@
 - Full XEP-0172 User Nickname support
 - New `@converse/daemon` and `@converse/cli` packages for terminals and agents
 - `converse rooms create` and `rooms config` set up a groupchat from a spec file
+- `converse accounts register` registers an account, with an invite if needed
+- `converse contacts add`, `remove`, `approve` and `deny` manage the roster
+- `api.account.register()` and `api.account.form` for in-band registration
 - The daemon never creates a groupchat on a join, nor with the server's defaults
 - 1:1 audio calls over Jingle (XEP-0167, XEP-0353 and XEP-0215)
 - Record and send voice messages with the opt-in `converse-voice-messages`
@@ -46,6 +49,7 @@
 - While offline, the UI shows it and marks messages as not sent yet
 - On trusted devices, a dropped session stays shown and keeps retrying
 - Reconnection attempts back off, from 3 seconds up to a minute
+- New `connect_timeout` setting: an attempt not logged in by then is retried
 - `retry_initial_connection` retries when the server is unreachable at startup
 - Logging in with the browser's stored password can be turned off
 - Plugins can vouch for resuming a session through `unattendedLogin`
@@ -60,6 +64,7 @@
 - New `MUC.onCreated()`, called when our join created the groupchat, to override
 - New `api.rooms.config`, `exists`, `destroy` and `api.rooms.affiliations.grant`
 - `api.send` returns whether it sent; `api.settings.extend` can deep-merge
+- `client_name`, `client_type`, `caps_node` and `resource_prefix` settings
 - `muc_ping_interval` checks that silent groupchats still have us (XEP-0410)
 - A restarted daemon resumes its stream, if the server still holds it
 
@@ -70,6 +75,10 @@
 - Credentials that a plugin supplies log in to the account they name
 - `api.send` and `api.sendIQ` refuse to send before login has finished
 - Reconnecting no longer gives up when a retry fails before login
+- A server that never answers a connection attempt no longer stops reconnecting
+- Under Node, giving up on a connection that's still opening no longer crashes
+- OOB media now respects the media domain allowlists (thanks to arpitjain099)
+- `http:` images, videos and audio show inline on `https:` pages, over https
 - A failed connection is retried over the other transport, if configured
 - `connected`, not `reconnected`, fires when the first connection is a retry
 - A groupchat that has dropped us is rejoined, also when it says so only later
@@ -78,6 +87,7 @@
 - Logging out on a trusted device kept the chats open
 - With IndexedDB, all pending changes are written on page leave or logout
 - Clearing the cache could empty the roster on the next login
+- A contact request from a roster contact at "none" is no longer ignored
 - With URL routing, the address bar shows the open chat again after login
 - The info button in the "Query for Groupchats" modal works again
 - The "Add groupchat" modal lacked an address field for some configurations
@@ -104,6 +114,8 @@
 - `auto_configure` refuses room settings the server lacks, rather than drop them
 - Five documented configuration defaults, such as `theme`, are corrected
 - Rejoining a groupchat no longer lists the same occupant twice
+- Contact presences no longer crash a resumed or reconnected session
+- The Add Contact modal reports success only once the server accepts the add
 
 ### Other changes
 

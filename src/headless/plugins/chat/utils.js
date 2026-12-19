@@ -11,7 +11,7 @@ import _converse from '../../shared/_converse.js';
 import api from '../../shared/api/index.js';
 import converse from '../../shared/api/public.js';
 import log from '@converse/log';
-import { isArchived, isHeadline, isMUCPrivateMessage, isServerMessage } from '../../shared/parsers.js';
+import { isArchived, isHeadline, isIncomingServerMessage, isMUCPrivateMessage } from '../../shared/parsers.js';
 import { parseMessage } from './parsers.js';
 import { PRIVATE_CHAT_TYPE } from '../../shared/constants.js';
 
@@ -76,6 +76,10 @@ export function autoJoinChats() {
     api.trigger('privateChatsAutoJoined');
 }
 
+/**
+ * Registered as soon as we're connected, so that no message is dropped while
+ * the cached presences are read.
+ */
 export function registerMessageHandlers() {
     api.connection.get().addHandler(
         /** @param {Element} stanza */
@@ -83,7 +87,6 @@ export function registerMessageHandlers() {
             if (
                 ['groupchat', 'error'].includes(stanza.getAttribute('type')) ||
                 isHeadline(stanza) ||
-                isServerMessage(stanza) ||
                 isArchived(stanza)
             ) {
                 return true;
@@ -113,7 +116,9 @@ export function registerMessageHandlers() {
 export async function handleMessageStanza(stanza) {
     stanza = stanza instanceof Element ? stanza : stanza.tree();
 
-    if (isServerMessage(stanza)) {
+    await api.waitUntil('presencesInitialized');
+
+    if (await isIncomingServerMessage(stanza)) {
         // Prosody sends headline messages with type `chat`, so we need to filter them out here.
         const from = stanza.getAttribute('from');
         return log.info(`handleMessageStanza: Ignoring incoming server message from JID: ${from}`);
