@@ -93,7 +93,7 @@ export async function shouldNotifyOfGroupMessage(attrs) {
     const nick = room.get('nick');
 
     if (api.settings.get('notify_nicknames_without_references')) {
-        is_mentioned = new RegExp(`\\b${nick}\\b`).test(attrs.body);
+        is_mentioned = room.isOwnNicknameInText(attrs.body);
     }
 
     const is_not_mine = sender !== nick;
@@ -180,6 +180,9 @@ async function shouldNotifyOfMessage(data) {
     if (!attrs.is_headline && api.settings.get('show_desktop_notifications') === 'all') {
         return true;
     }
+    // A headline without a feed isn't shown anywhere else
+    if (attrs.is_headline && !chatbox) return true;
+
     return isMessageToHiddenChat(chatbox);
 }
 

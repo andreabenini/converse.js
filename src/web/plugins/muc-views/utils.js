@@ -32,23 +32,32 @@ const COMMAND_TO_ROLE = {
  * @async
  * @param {import('./types').MUCInvitationObj} obj
  */
-export function confirmDirectMUCInvitation({ contact, jid, reason }) {
-    if (!reason) {
-        return api.confirm(
-            __('Invitation to a groupchat'),
-            __('%1$s has invited you to join the groupchat "%2$s"', contact, jid),
-        );
+export function confirmMUCInvitation({ contact, jid, reason, mediated }) {
+    let message;
+    if (contact && mediated) {
+        message = reason
+            ? __(
+                  'The groupchat "%1$s" says that %2$s has invited you to join it, and left the following reason: "%3$s"',
+                  jid,
+                  contact,
+                  reason,
+              )
+            : __('The groupchat "%1$s" says that %2$s has invited you to join it', jid, contact);
+    } else if (contact) {
+        message = reason
+            ? __(
+                  '%1$s has invited you to join the groupchat "%2$s", and left the following reason: "%3$s"',
+                  contact,
+                  jid,
+                  reason,
+              )
+            : __('%1$s has invited you to join the groupchat "%2$s"', contact, jid);
     } else {
-        return api.confirm(
-            __('Invitation to a groupchat'),
-            __(
-                '%1$s has invited you to join the groupchat "%2$s", and left the following reason: "%3$s"',
-                contact,
-                jid,
-                reason,
-            ),
-        );
+        message = reason
+            ? __('You have been invited to join the groupchat "%1$s", with the following reason: "%2$s"', jid, reason)
+            : __('You have been invited to join the groupchat "%1$s"', jid);
     }
+    return api.confirm(__('Invitation to a groupchat'), message);
 }
 
 /**
@@ -167,12 +176,12 @@ function setRole(
     if (!muc.validateRoleOrAffiliationChangeArgs(command, args)) {
         return false;
     }
-    const nick_or_jid = muc.getNickOrJIDFromCommandArgs(args);
-    if (!nick_or_jid) {
+    const parsed_args = muc.parseCommandArgs(args);
+    if (!parsed_args) {
         return false;
     }
-    const reason = args.split(nick_or_jid, 2)[1].trim();
-    // We're guaranteed to have an occupant due to getNickOrJIDFromCommandArgs
+    const { nick_or_jid, reason } = parsed_args;
+    // We're guaranteed to have an occupant due to parseCommandArgs
     const occupant = muc.getOccupant(nick_or_jid);
     muc.setRole(occupant, role, reason, undefined, /** @param {Error} e */ (e) => muc.onCommandError(e));
     return true;
@@ -197,13 +206,13 @@ function verifyAndSetAffiliation(
     if (!muc.validateRoleOrAffiliationChangeArgs(command, args)) {
         return false;
     }
-    const nick_or_jid = muc.getNickOrJIDFromCommandArgs(args);
-    if (!nick_or_jid) {
+    const parsed_args = muc.parseCommandArgs(args);
+    if (!parsed_args) {
         return false;
     }
+    const { nick_or_jid, reason } = parsed_args;
 
     let jid;
-    const reason = args.split(nick_or_jid, 2)[1].trim();
     const occupant = muc.getOccupant(nick_or_jid);
     if (occupant) {
         jid = occupant.get('jid');

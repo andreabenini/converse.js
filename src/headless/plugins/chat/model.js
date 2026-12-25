@@ -136,15 +136,17 @@ class ChatBox extends ModelWithVCard(ModelWithMessages(ModelWithContact(ColorAwa
                  * or retractions that arrived before the original message).
                  * @event _converse#afterMessageCreated
                  * @param {ChatBox} context - The chatbox the message belongs to.
-                 * @param {Message} data - The newly created message model.
+                 * @param {Message} data - The message model, newly created unless what arrived
+                 *  was another version (XEP-0308) of a message we had.
+                 * @param {MessageAttributes} attrs - The attributes of the version that arrived.
                  * @example
                  *   api.listen.on('afterMessageCreated', (chatbox, message) => {
                  *       // e.g. apply any stored dangling reactions to this message
                  *   });
                  */
-                if (msg) await api.hook('afterMessageCreated', this, msg);
+                if (msg) await api.hook('afterMessageCreated', this, msg, attrs);
                 this.notifications.set({ 'chat_state': null });
-                this.handleUnreadMessage(msg);
+                if (msg?.isCurrentVersion(attrs)) this.handleUnreadMessage(msg);
             }
         }
     }
@@ -217,7 +219,8 @@ class ChatBox extends ModelWithVCard(ModelWithMessages(ModelWithContact(ColorAwa
                 this.contact &&
                 !['none', 'to', undefined].includes(this.contact.get('subscription')) &&
                 !attrs.is_archived &&
-                !attrs.is_carbon
+                !attrs.is_carbon &&
+                api.settings.get('send_chat_markers').includes('received')
             ) {
                 sendMarker(attrs.from, attrs.msgid, 'received');
             }

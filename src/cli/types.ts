@@ -17,6 +17,7 @@ export type Options = {
     from?: string;
     conversation?: string;
     mention?: boolean;
+    type?: string; // The type of event to wait for
     timeout?: string; // Seconds
     batch?: string; // Seconds a stream gathers events for, before printing them together
     drafts?: boolean; // Stream draft events too
@@ -31,6 +32,7 @@ export type Options = {
     unencrypted?: boolean; // Resend without encryption
     remove?: boolean; // Withdraw a reaction
     nick?: string; // The nickname to join a room with
+    reason?: string; // Why a room is destroyed, or someone is invited to it
     file?: string; // A JSON file with a room's settings and affiliations, or "-" for stdin
     set?: string[]; // Room settings, each as name=value
     member?: string[]; // JIDs to make members of a room
@@ -69,5 +71,6 @@ export type Command = {
     options?: Option[];
     exits?: number[]; // The exit codes besides those every command has
     examples: string[];
+    streams?: boolean; // Its stdout is a stream of events, so with --json its errors go to stderr alone
     run(ctx: Context): number | Promise<number>; // Resolves to the exit code
 };

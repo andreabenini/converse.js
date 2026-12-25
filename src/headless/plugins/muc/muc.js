@@ -285,7 +285,12 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
         // Reset `mam_initialized` too: we're entering afresh, so the post-entry
         // history fetch hasn't happened yet (see MUCSession defaults).
         // Clear `was_entered`, so that it isn't carried over to a later reconnection.
-        this.session.save({ connection_status: ROOMSTATUS.CONNECTING, mam_initialized: false, was_entered: false });
+        this.session.save({
+            connection_status: ROOMSTATUS.CONNECTING,
+            mam_initialized: false,
+            was_entered: false,
+            error_condition: undefined,
+        });
         // So that a join still looking the MUC up isn't taken for an unanswered one.
         this.#heard_at = Date.now();
 
@@ -1027,6 +1032,12 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
 
         if (u.isErrorStanza(result)) {
             log.error(result);
+            // Undone here, so that our caller sees it. The message handler, which parses the
+            // stanza first, finds the message by its `retraction_id` and does the rest.
+            message.save({
+                retracted: undefined,
+                error_condition: getErrorCondition(/** @type {Element} */ (result).querySelector('error')),
+            });
         } else if (result instanceof TimeoutError) {
             log.error(result);
             message.save({
@@ -1182,8 +1193,6 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
     async clearCache() {
         const occupants = this.occupants?.models ?? [];
         await Promise.all([super.clearCache(), ...occupants.map((o) => o.messages?.clearStore({ silent: true }))]);
-        // They're removed below, out of reach of `unload()`.
-        occupants.forEach((o) => o.unload());
         await this.occupants?.clearStore({ silent: true });
         await Promise.all(
             [this.session, this.features, this.config].map(
@@ -1280,9 +1289,11 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
 
     getAllKnownNicknamesRegex() {
         const longNickString = this.getAllKnownNicknames()
+            // Longest first, so that `alice` doesn't match in a mention of `alice[m]`
+            .sort((a, b) => b.length - a.length)
             .map((n) => p.escapeRegexString(n))
             .join('|');
-        return RegExp(`(?:\\p{P}|\\p{Z}|^)@(${longNickString})(?![\\w@-])`, 'uig');
+        return RegExp(`(?:\\p{P}|\\p{Z}|^)@(${longNickString})(?![\\p{L}\\p{M}\\p{N}_@-])`, 'uig');
     }
 
     /**
@@ -1315,12 +1326,12 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
      * @param { String } text
      */
     parseTextForReferences(text) {
-        const mentions_regex = /(\p{P}|\p{Z}|^)([@][\w_-]+(?:\.\w+)*)/giu;
-        if (!text || !mentions_regex.test(text)) {
+        const nicknames = text?.includes('@') ? this.getAllKnownNicknames() : [];
+        if (!nicknames.length) {
             return [text, []];
         }
 
-        const getMatchingNickname = p.findFirstMatchInArray(this.getAllKnownNicknames());
+        const getMatchingNickname = p.findFirstMatchInArray(nicknames);
 
         const matchToReference = (match) => {
             let at_sign_index = match[0].indexOf('@');
@@ -1615,16 +1626,23 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
         this.createMessage({ message, 'type': 'error' });
     }
 
-    getNickOrJIDFromCommandArgs(args) {
+    /**
+     * Parse the arguments of a moderator command, such as `/kick nick reason`.
+     * Shows an error message if they don't identify a single participant.
+     * @param {string} args
+     * @returns {{ nick_or_jid: string, reason: string }|undefined}
+     */
+    parseCommandArgs(args) {
         const { __ } = _converse;
-        if (u.isValidJID(args.trim())) {
-            return args.trim();
+        // Test only the first word, since `isValidJID` accepts spaces
+        const [first_word] = args.trim().split(/\s/, 1);
+        if (u.isValidJID(first_word)) {
+            return { nick_or_jid: first_word, reason: args.trim().slice(first_word.length).trim() };
         }
         if (!args.startsWith('@')) {
             args = '@' + args;
         }
-        const result = this.parseTextForReferences(args);
-        const references = result[1];
+        const [text, references] = this.parseTextForReferences(args);
         if (!references.length) {
             const message = __("Error: couldn't find a groupchat participant based on your arguments");
             this.createMessage({ message, 'type': 'error' });
@@ -1635,14 +1653,14 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
             this.createMessage({ message, 'type': 'error' });
             return;
         }
-        const nick_or_jid = references.pop().value;
-        const reason = args.split(nick_or_jid, 2)[1];
+        const { value, end } = references[0];
+        const reason = text.slice(end);
         if (reason && !reason.startsWith(' ')) {
             const message = __("Error: couldn't find a groupchat participant based on your arguments");
             this.createMessage({ message, 'type': 'error' });
             return;
         }
-        return nick_or_jid;
+        return { nick_or_jid: value, reason: reason.trim() };
     }
 
     validateRoleOrAffiliationChangeArgs(command, args) {
@@ -2287,12 +2305,10 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
                 ...(attrs.body !== undefined && !message.get('edited') ? { body: attrs.body } : {}),
             };
         } else if (this.isOwnMessage(attrs) && attrs.replace_id === message.get('msgid')) {
-            // The room reflected our correction of this message. The message keeps
-            // its original stanza-id and gains that of the correction. Sending the
+            // The room reflected our correction of this message. Sending the
             // correction cleared `received`, which its reflection sets again.
             return {
                 ...new_attrs,
-                correction_stanza_ids: message.getCorrectionStanzaIDs(attrs),
                 ...(confirms(true) ? { received: new Date().toISOString() } : {}),
             };
         }
@@ -2766,11 +2782,13 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
              * retractions that arrived before the original message).
              * @event _converse#afterMessageCreated
              * @param {MUC} context - The MUC chatroom the message belongs to.
-             * @param {MUCMessage} data - The newly created message model.
+             * @param {MUCMessage} data - The message model, newly created unless what arrived
+             *  was another version (XEP-0308) of a message we had.
+             * @param {MessageAttributes} attrs - The attributes of the version that arrived.
              */
-            if (msg) await api.hook('afterMessageCreated', this, msg);
+            if (msg) await api.hook('afterMessageCreated', this, msg, attrs);
             this.removeNotification(attrs.nick, ['composing', 'paused']);
-            this.handleUnreadMessage(msg);
+            if (msg?.isCurrentVersion(attrs)) this.handleUnreadMessage(msg);
         }
     }
 
@@ -3049,6 +3067,9 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
             return;
         }
 
+        // Before the status, so that whoever listens for that finds the condition set.
+        this.session.save({ error_condition: condition });
+
         if (error_type === 'modify') {
             this.handleModifyError(stanza);
         } else if (error_type === 'auth') {
@@ -3263,20 +3284,28 @@ class MUC extends ModelWithVCard(ModelWithMessages(ColorAwareModel(ChatBoxBase))
     }
 
     /**
+     * Whether the text contains the current user's nickname as a separate word.
+     * @param {string} [text]
+     * @returns {boolean}
+     */
+    isOwnNicknameInText(text) {
+        return u.containsName(text, this.get('nick'));
+    }
+
+    /**
      * Returns a boolean to indicate whether the current user
      * was mentioned in a message.
      * @param {BaseMessage} message - The text message
      */
     isUserMentioned(message) {
-        const nick = this.get('nick');
         if (message.get('references').length) {
             const mentions = message
                 .get('references')
                 .filter((ref) => ref.type === 'mention')
                 .map((ref) => ref.value);
-            return mentions.includes(nick);
+            return mentions.includes(this.get('nick'));
         } else {
-            return new RegExp(`\\b${nick}\\b`).test(message.get('body'));
+            return this.isOwnNicknameInText(message.get('body'));
         }
     }
 

@@ -5,9 +5,11 @@
  * @module @converse/daemon/contacts
  */
 import { api } from '@converse/headless';
+import { toPresence } from './dto.js';
 import { ERRORS, RPCError } from './protocol.js';
 import { parseJID, resolveJID } from './resolve.js';
 import { requireRoster } from './session.js';
+import { conditionOf } from './stanza-errors.js';
 import { TIMED_OUT, withTimeout } from './timeout.js';
 
 /**
@@ -23,11 +25,14 @@ export function contactMethods() {
         /**
          * The roster, by name, with a query matching a contact's name or JID
          * ignoring case. The names come from the contacts, so they're untrusted.
-         * @param {Object} [params]
+         * The note of a request may be a stranger's, so as with the events of
+         * requests, only full access gets it.
+         * @param {Object} params
          * @param {string} [params.query]
+         * @param {import('./types').Client} client
          * @returns {Promise<{ contacts: import('./types').ContactSummary[] }>}
          */
-        async 'contacts.list'({ query } = {}) {
+        async 'contacts.list'({ query }, client) {
             if (query !== undefined && typeof query !== 'string') {
                 throw new RPCError(ERRORS.INVALID_PARAMS, '"query" must be text.');
             }
@@ -36,7 +41,9 @@ export function contactMethods() {
             const contacts = (await api.contacts.get()).map(toContactSummary);
             const matching = contacts.filter(({ jid, name }) => `${name ?? ''} ${jid}`.toLowerCase().includes(wanted));
             matching.sort((a, b) => (a.name ?? a.jid).localeCompare(b.name ?? b.jid));
-            return { contacts: matching };
+            if (client.access === 'full') return { contacts: matching };
+
+            return { contacts: matching.map(({ request_message: _request_message, ...contact }) => contact) };
         },
 
         /**
@@ -57,7 +64,7 @@ export function contactMethods() {
                 Promise.all(
                     (presence?.resources.models ?? []).map(async (resource) => ({
                         name: resource.get('name'),
-                        presence: resource.get('show') || resource.get('presence') || 'offline',
+                        presence: toPresence(resource.get('show') || resource.get('presence') || 'offline'),
                         priority: resource.get('priority') ?? 0,
                         status: resource.get('status') ?? null,
                         identities: await discoIdentities(`${bare_jid}/${resource.get('name')}`),
@@ -68,7 +75,7 @@ export function contactMethods() {
                 jid: bare_jid,
                 name: contact?.getDisplayName({ no_jid: true }) ?? vcard?.fullname ?? null,
                 on_roster: !!contact,
-                presence: contact?.presence?.getStatus() ?? 'offline',
+                presence: toPresence(contact?.presence?.getStatus() ?? 'offline'),
                 vcard,
                 resources,
             };
@@ -201,7 +208,9 @@ export function contactMethods() {
      */
     function rosterError(e, doing) {
         const reason = e instanceof Error ? e.message : String(e);
-        return new RPCError(ERRORS.INTERNAL_ERROR, `The server didn't let us ${doing}: ${reason}.`);
+        return new RPCError(ERRORS.INTERNAL_ERROR, `The server didn't let us ${doing}: ${reason}.`, {
+            condition: conditionOf(e),
+        });
     }
 
     /** @param {string} jid */
@@ -247,7 +256,7 @@ export function toContactSummary(contact) {
     return {
         jid: contact.get('jid'),
         name: contact.getDisplayName({ no_jid: true }) ?? null,
-        presence: contact.presence?.getStatus() ?? 'offline',
+        presence: toPresence(contact.presence?.getStatus() ?? 'offline'),
         requesting: !!contact.get('requesting'),
         request_message: contact.get('request_message') ?? null,
     };

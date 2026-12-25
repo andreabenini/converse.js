@@ -6,19 +6,12 @@
  */
 import { api, converse, errors } from '@converse/headless';
 import { ERRORS, RPCError } from './protocol.js';
+import { conditionOf, isRefusal, saidIn } from './stanza-errors.js';
 
 const { Strophe } = converse.env;
 
 /** The affiliations a room keeps a list of. */
 const AFFILIATION_LISTS = ['owner', 'admin', 'member', 'outcast'];
-
-/**
- * What the sender of an error said about it, as a sentence to add to a message, if it said anything.
- * @param {import('@converse/headless').errors.StanzaError} error
- */
-function saidIn(error) {
-    return error.text ? ` It said: "${error.text}".` : '';
-}
 
 /**
  * Why a request about a room failed, as an RPCError: a stanza error from the
@@ -44,19 +37,19 @@ export function roomError(e, jid, doing) {
     }
     if (!(e instanceof errors.StanzaError)) return e;
 
-    const condition = e.name;
+    const condition = conditionOf(e);
     const said = saidIn(e);
     if (condition === 'item-not-found') {
-        return new RPCError(ERRORS.NOT_FOUND, `There's no room ${jid}.${said}`);
+        return new RPCError(ERRORS.NOT_FOUND, `There's no room ${jid}.${said}`, { condition });
     }
-    if (condition === 'forbidden' || condition === 'not-allowed' || condition === 'not-authorized') {
+    if (isRefusal(e)) {
         return new RPCError(
             ERRORS.FORBIDDEN,
             `${jid} wouldn't let us ${doing} (${condition}): that takes an owner of the room.${said}`,
             { condition },
         );
     }
-    return new RPCError(ERRORS.INTERNAL_ERROR, `${jid} wouldn't let us ${doing} (${condition}).${said}`, {
+    return new RPCError(ERRORS.INTERNAL_ERROR, `${jid} wouldn't let us ${doing} (${e.name}).${said}`, {
         condition,
     });
 }
@@ -94,7 +87,7 @@ export async function roomExists(jid) {
         throw new RPCError(
             ERRORS.NOT_FOUND,
             `There's no groupchat service we can reach at ${service} (${e.name}).${saidIn(e)}`,
-            { condition: e.name },
+            { condition: conditionOf(e) },
         );
     }
 }

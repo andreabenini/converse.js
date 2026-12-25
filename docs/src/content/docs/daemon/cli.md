@@ -149,6 +149,28 @@ are considered. Use `read` for earlier ones.
 converse wait --from juliet --mention --timeout 300
 ```
 
+`--type` waits for something other than a message. Only `--from` and `--timeout`
+can be used with it:
+
+- `--type presence`: a contact's availability changes. A contact who is online
+  already when `wait` starts is no match.
+- `--type request`: someone asks to see your presence. A request that's accepted
+  at once, because you asked them first, is no match.
+- `--type invitation`: someone invites you to a room, directly or through the room.
+  Through a room, `--from` only matches if the room shows the JID of who invited you.
+
+Waiting accepts and declines nothing. The text sent with a request or an
+invitation is shown only at full access, since a stranger may have written it. With
+`--json`, the event is printed with its type:
+
+```sh
+converse wait --type invitation --json
+```
+
+```json
+{"type":"invitation","invitation":{"room":"garden@conference.capulet.lit","from":"juliet@capulet.lit","mediated":false}}
+```
+
 ### `watch`
 
 Stays connected and prints each incoming message as it arrives, one line each,
@@ -163,7 +185,8 @@ juliet@capulet.lit  01a183d1-2cc2-74f2-8de3-fd8a38834143  2026-10-28T09:12:03Z (
 A one-line notice on standard error says what's being watched. Nothing else is
 printed on standard output, so it can be piped. With `--json`, each line is one
 event, `{"type": "message", "message": {...}}`, and the message is the same object
-that `wait --json` and `inbox --json` print.
+that `wait --json` and `inbox --json` print. An error is printed on standard
+error alone, even with `--json`.
 
 `watch` exits 0 when stopped with Ctrl-C or SIGTERM, or when whatever reads its
 output goes away (as `head` does). It exits 7 when the daemon stops or the
@@ -365,8 +388,9 @@ Lists your roster contacts with their presence. A query matches a contact's name
 or JID, ignoring case.
 
 Someone who asked to see your presence, and has no answer yet, is listed too,
-marked `[wants to subscribe]`, with the note they sent quoted. Answer them with
-`contacts approve` or `contacts deny`.
+marked `[wants to subscribe]`. The note they sent is quoted too, but only at full
+access, since a stranger may have written it. Answer them with `contacts approve`
+or `contacts deny`.
 
 The four commands below change who sees your presence, and who can message you
 on a server that blocks strangers, so they need full access. A restricted
@@ -458,7 +482,10 @@ is created as `rooms create` does, from its spec if it has one.
 ### `rooms create <room>`
 
 Creates a room with the settings and affiliations given, and joins it as
-`rooms join` does. Full access only.
+`rooms join` does. Full access only: this command, `rooms config`,
+`rooms invite` and `rooms destroy` always connect at full access, whatever
+`access` the config gives the CLI, so they fail for a client that has only
+the restricted socket.
 
 - `--file <path>`: reads the settings and affiliations from this JSON file, or from stdin if it is `-`, instead of the room's spec: `{"settings": {"membersonly": true}, "affiliations": {"member": ["jid"]}}`.
 - `--set <name=value>`: sets one setting, overriding the file. Give it once for each setting. A setting that takes several values takes them comma-separated.
@@ -506,6 +533,23 @@ banned: such a JID is left as it is, and the output says so. A ban is lifted
 only with `--unban`, or, for a banned JID that the spec lists under another
 affiliation, if you say yes when asked at a terminal.
 
+### `rooms destroy <room>`
+
+Destroys a room you own, telling whoever is in it, and forgets it, so a restart
+won't try to rejoin it. Full access only, and owner of the room. You needn't be
+in it.
+
+- `--reason <text>`: why it is destroyed, for those in it.
+
+### `rooms invite <room> <jid>`
+
+Invites someone to a room you are in, with a direct invitation (XEP-0249),
+which their client can offer to join. In a members-only room they are made a
+member first, so they can. Full access only, since it messages someone
+outside the send policy.
+
+- `--reason <text>`: why, shown with the invitation.
+
 ### `rooms leave <room>`
 
 Leaves a room, and forgets it. A room under `rooms` in the config is joined
@@ -551,11 +595,37 @@ the connection, and says it was asked to stop.
 
 Lists the configured accounts, with each one's JID, and marks the default one.
 
+### `invites create [username]`
+
+Asks your account's server for an invite to register an account on it
+([XEP-0401](https://xmpp.org/extensions/xep-0401.html)), and prints its token
+and URI, with its landing page and when it expires if the server gives them.
+Given a username, the invite is for that account. Without one, whoever uses the
+invite picks a username.
+
+The server decides who may create invites. ejabberd needs `mod_invites` with
+`access_create_account` allowing your account, and Prosody needs
+`mod_invites_adhoc` and an admin account. Prosody doesn't reserve the username:
+the command then says so on stderr, and `jid` is `null` in the JSON.
+
+The token registers an account with `accounts register`:
+
+```
+token=$(converse invites create juliet --json | jq -r .token)
+converse accounts register juliet@example.org --token="$token"
+```
+
+Full access only: this always connects at full access, so it fails for a client
+that has only the restricted socket. If the server refuses, stderr gives the
+reason and its error condition. The exit code is 10 if your account may not
+create invites, and 1 for any other refusal.
+
 ## Options for every command
 
 - `--account <name>`: uses this account instead of the default one.
   `CONVERSE_ACCOUNT=<name>` does the same.
 - `--json`: prints the daemon's JSON instead of text. Lists print one object per line.
+  A failure is printed as an [error object](#errors-as-json).
 - `-h`, `--help`: shows the command's help, or the overview without a command,
   and exits.
 - `-v`, `--version`: shows the version and exits.
@@ -606,4 +676,23 @@ Scripts and agents can branch on these. A code never changes its meaning.
 | 7 | The daemon isn't running, and couldn't be started, or it went away while `watch` ran |
 | 8 | Not sent yet: the connection dropped during the send. It goes out once the daemon is connected again |
 | 9 | Not in the room: the daemon isn't in it, or the room said so, and nothing reached it |
-| 10 | The room refused: that takes an affiliation we don't have there, such as owner |
+| 10 | The room or server refused: that takes rights we don't have there, such as a room's owner has |
+
+### Errors as JSON
+
+With `--json`, a command that fails prints an error object on standard output,
+besides the usual text on standard error. The exit code stays the same.
+
+```json
+{"error":{"condition":"forbidden","message":"lobby@conference.example.org wouldn't let us configure it (forbidden): that takes an owner of the room."}}
+```
+
+- `condition` is the XMPP error condition the server or room refused with. It says
+  more than the exit code: 10 can be `forbidden`, `not-allowed` or
+  `not-authorized`. It's left out when no such refusal is behind the failure, as
+  for bad usage, or when the daemon isn't running. `accounts register`
+  and `invites create` give reasons of their own there too, such as `timeout` or
+  `invalid-username`.
+- `message` is the text printed on standard error.
+
+`watch` prints only events on standard output, so its errors go to standard error alone.

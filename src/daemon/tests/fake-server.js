@@ -6,7 +6,7 @@
  */
 import { converse } from '@converse/headless';
 
-const { Strophe, stx } = converse.env;
+const { Stanza, Strophe, stx } = converse.env;
 
 const NS_MAM = 'urn:xmpp:mam:2';
 const NS_RSM = 'http://jabber.org/protocol/rsm';
@@ -20,17 +20,19 @@ const TIMED_OUT = Symbol('timed out');
  * @param {(stanza: import('strophe.js').Builder) => void} options.receive
  * @param {string} options.jid - Our full JID
  * @param {string[]} [options.server_features] - What the server's disco#info lists
- * @param {{ id: string, from: string, to: string, body: string, time: string, origin_id?: string }[]} [options.archive]
+ * @param {{ id: string, from: string, to: string, body: string, time: string, origin_id?: string, msgid?: string, replace_id?: string }[]} [options.archive]
  *  Messages in our account's archive, oldest first, each with the stanza-id the archive
- *  assigned it and the origin-id its sender gave it, if any. If given, our account supports MAM.
- * @param {Record<string, { id: string, from: string, body: string, time: string }[]>} [options.room_archives]
+ *  assigned it, and, if its sender gave them, its origin-id, its `id` attribute and the id of the
+ *  message it corrects (XEP-0308). If given, our account supports MAM.
+ * @param {Record<string, { id: string, from: string, body: string, time: string, msgid?: string, replace_id?: string }[]>} [options.room_archives]
  *  Rooms' archives by room JID, each oldest first, with the stanza-id the room assigned each
  *  message and the occupant JID it came from. The rooms listed support MAM.
  * @param {boolean} [options.fulltext] - Whether the archive offers full-text search (XEP-0431), which
  *  matches each word of the text case-insensitively in a message's body. Defaults to true.
  * @param {'answer'|'error'|'silent'} [options.mam_mode] - How MAM queries are answered: with the
  *  archive, with an error, or not at all (so that they time out). Can be changed with `setMAMMode`.
- * @param {{ jid: string, put_url: string, get_url: string, max_file_size: number }} [options.upload_service]
+ * @param {{ jid: string, put_url: string, get_url: string, max_file_size: number, refuses?: string }} [options.upload_service]
+ *  `refuses` is the condition it refuses every slot with, if it does.
  */
 export function serve({
     connection,
@@ -133,6 +135,14 @@ export function serve({
                 </iq>`;
         }
         const slot_request = iq.querySelector(`request[xmlns="${Strophe.NS.HTTPUPLOAD}"]`);
+        if (slot_request && to === upload_service?.jid && upload_service.refuses) {
+            return stx`
+                <iq xmlns="jabber:client" type="error" from="${to}" to="${jid}" id="${id}">
+                    <error type="cancel">
+                        ${Stanza.unsafeXML(`<${upload_service.refuses} xmlns="urn:ietf:params:xml:ns:xmpp-stanzas"/>`)}
+                    </error>
+                </iq>`;
+        }
         if (slot_request && to === upload_service?.jid) {
             return stx`
                 <iq xmlns="jabber:client" type="result" from="${to}" to="${jid}" id="${id}">
@@ -177,7 +187,7 @@ export function serve({
 
         let matches = (room ? room_archives[room] : archive).filter(
             (m) =>
-                (!with_jid || m.from === with_jid || m.to === with_jid) &&
+                (!with_jid || [m.from, m.to].some((j) => j && Strophe.getBareJidFromJid(j) === with_jid)) &&
                 (!start || m.time >= start) &&
                 (!end || m.time <= end) &&
                 words.every((word) => m.body.toLowerCase().includes(word)),
@@ -196,8 +206,9 @@ export function serve({
                     <result xmlns="${NS_MAM}" queryid="${query.getAttribute('queryid')}" id="${m.id}">
                         <forwarded xmlns="urn:xmpp:forward:0">
                             <delay xmlns="urn:xmpp:delay" stamp="${m.time}"/>
-                            <message xmlns="jabber:client" from="${m.from}" to="${room ? jid : m.to}" type="${room ? 'groupchat' : 'chat'}">
+                            <message xmlns="jabber:client" from="${m.from}" to="${room ? jid : m.to}" type="${room ? 'groupchat' : 'chat'}" id="${m.msgid ?? ''}">
                                 <body>${m.body}</body>
+                                ${m.replace_id ? stx`<replace xmlns="${Strophe.NS.MESSAGE_CORRECT}" id="${m.replace_id}"/>` : ''}
                                 ${m.origin_id ? stx`<origin-id xmlns="${Strophe.NS.SID}" id="${m.origin_id}"/>` : ''}
                             </message>
                         </forwarded>

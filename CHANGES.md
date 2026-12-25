@@ -12,6 +12,7 @@
 - `credentials_url` and `beforeFetchLoginCredentials` are removed
 - `api.user.login()` takes `{ automatic: true }` instead of a boolean
 - `chat.sendMessage()` rejects with an error whose `code` gives the reason
+- `api.adhoc.fetchCommandForm()` rejects with an `Error`, not a stanza or `null`
 - `api.modal.remove()` takes only the modal's name, not a modal instance
 - The `time_format` setting is removed; message times are shown as relative
 - `converse-location-button` and the toolbar's `show_*_button` props are gone
@@ -21,6 +22,8 @@
 - Resource binding is skipped on stream resumption; listen to `streamResumed`
 - Modals no longer fire `*.bs.modal` events; listen to `converse:modal:*`
 - Modals close on `data-converse-dismiss`, no longer on `data-bs-dismiss`
+- The `confirmDirectMUCInvitation` hook is renamed `confirmMUCInvitation`
+- `MUC#getNickOrJIDFromCommandArgs` is replaced by `MUC#parseCommandArgs`
 
 ### Features
 
@@ -35,9 +38,17 @@
 - New `@converse/daemon` and `@converse/cli` packages for terminals and agents
 - `converse rooms create` and `rooms config` set up a groupchat from a spec file
 - `converse accounts register` registers an account, with an invite if needed
+- `converse invites create` asks the server for an account invite (XEP-0401)
 - `converse contacts add`, `remove`, `approve` and `deny` manage the roster
+- Contacts and message senders that are bots show a robot badge
 - `api.account.register()` and `api.account.form` for in-band registration
+- Register with an invite code or invite link in the web UI (XEP-0445)
 - The daemon never creates a groupchat on a join, nor with the server's defaults
+- The daemon's `policy.rooms` takes a prefix of room names, as `agents-*@service`
+- `converse rooms destroy` and `rooms invite` (XEP-0249) for full-access clients
+- #4311: `converse --json` prints errors as JSON, with the XMPP error condition
+- `converse wait --type` waits for presence, contact requests or invitations
+- Invitations sent through a groupchat (XEP-0045) can be accepted
 - 1:1 audio calls over Jingle (XEP-0167, XEP-0353 and XEP-0215)
 - Record and send voice messages with the opt-in `converse-voice-messages`
 - Search groupchats with XEP-0433; suggestions show their participant counts
@@ -72,6 +83,7 @@
 
 - #1440: Converse no longer clashes with Bootstrap on the hosting page
 - #4132: The emoji picker no longer crashes when emoji.json can't be loaded
+- #4283: No `received` marker is sent when `send_chat_markers` leaves it out
 - Credentials that a plugin supplies log in to the account they name
 - `api.send` and `api.sendIQ` refuse to send before login has finished
 - Reconnecting no longer gives up when a retry fails before login
@@ -85,6 +97,7 @@
 - No password reset tab for logins without a password, such as anonymous
 - An open dialog no longer stays on screen after logging out
 - Logging out on a trusted device kept the chats open
+- The login form no longer disappears on a device that isn't trusted
 - With IndexedDB, all pending changes are written on page leave or logout
 - Clearing the cache could empty the roster on the next login
 - A contact request from a roster contact at "none" is no longer ignored
@@ -110,12 +123,18 @@
 - A rejected write to browser extension storage now fires an `error` event
 - A daemon that lost a simultaneous start no longer takes over later
 - A daemon refused by a members-only groupchat says why, not that it timed out
+- The daemon no longer reports a retraction that a groupchat refused as done
+- The first messages of a new chat are no longer lost when they arrive together
 - `api.rooms.get` creates groupchats with the chatboxes registry's MUC class
 - `auto_configure` refuses room settings the server lacks, rather than drop them
 - Five documented configuration defaults, such as `theme`, are corrected
 - Rejoining a groupchat no longer lists the same occupant twice
 - Contact presences no longer crash a resumed or reconnected session
 - The Add Contact modal reports success only once the server accepts the add
+- #4109: Nicknames with brackets, such as `[irc-user]`, can be mentioned
+- Mentioning someone no longer picks another participant with a similar nickname
+- `/kick bob` and similar commands work when the nickname is `Bob`
+- `/ban` and similar commands accept a reason after a JID
 
 ### Other changes
 

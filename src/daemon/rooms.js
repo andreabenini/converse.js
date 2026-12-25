@@ -10,27 +10,16 @@
  * @module @converse/daemon/rooms
  */
 import { api, constants, converse, log } from '@converse/headless';
-import { toRoomDTO } from './dto.js';
+import { oneOf, toRoomDTO } from './dto.js';
 import { ERRORS, RPCError } from './protocol.js';
 import { parseJID, resolveRoomJID } from './resolve.js';
 import { askRoom, parseAffiliations, parseUnban, roomExists } from './room-config.js';
 import { getRooms, requireConnected } from './session.js';
+import { conditionOf } from './stanza-errors.js';
 import { readStateFile, writeStateFile } from './state-file.js';
 
 const { ROOMSTATUS } = converse;
 const { AFFILIATIONS, PRES_SHOW_VALUES, ROLES } = constants;
-
-/**
- * A value the room or an occupant sent, if it's one we expect, else the fallback.
- * The CLI shows these bare, so nothing else may get through.
- * @param {unknown} value
- * @param {string[]} allowed
- * @param {string} fallback
- * @returns {string}
- */
-function oneOf(value, allowed, fallback) {
-    return typeof value === 'string' && allowed.includes(value) ? value : fallback;
-}
 
 /** How long a join may take before we stop waiting for the room to confirm it. */
 const JOIN_TIMEOUT = 20000;
@@ -252,12 +241,13 @@ async function configureCreated(room, settings) {
 /**
  * The error for joining a room that isn't there.
  * @param {string} jid
+ * @param {string} [condition] - The stanza error condition that said so, if one did
  */
-function missingRoom(jid) {
+function missingRoom(jid, condition) {
     return new RPCError(
         ERRORS.NOT_FOUND,
         `There's no room ${jid}, and joining one doesn't create it. Create it with "rooms.create".`,
-        { see: ['rooms.create'], missing: true },
+        { see: ['rooms.create'], missing: true, condition },
     );
 }
 
@@ -288,18 +278,22 @@ export async function enter(room, nick, joining) {
     }
     const status = await settledStatus(room);
     if (status === ROOMSTATUS.ENTERED) return joining?.takeCreation(room);
+
+    const condition = room.session.get('error_condition');
     if (status === ROOMSTATUS.DISCONNECTED) {
         const why = room.session.get('disconnection_message');
         const reason = room.session.get('disconnection_reason');
         throw new RPCError(
             ERRORS.JOIN_REFUSED,
             `The room ${room.get('jid')} wouldn't let us in: ${why}${reason ? ` (${reason})` : ''}`,
+            { condition },
         );
     }
     if (status !== null) {
         throw new RPCError(
             ERRORS.JOIN_REFUSED,
             `The room ${room.get('jid')} wouldn't let us in, because ${REFUSALS[status]}.`,
+            { condition },
         );
     }
     throw new RPCError(
@@ -595,7 +589,7 @@ export function roomMethods({ config, policy, store, passwords, joining }) {
             let model = existing?.isEntered() ? existing : undefined;
             if (!model) {
                 // Looked for first, since joining a room that isn't there would create it.
-                if (!(await roomExists(jid))) throw missingRoom(jid);
+                if (!(await roomExists(jid))) throw missingRoom(jid, 'item-not-found');
 
                 const before = store.get(jid);
                 store.add(jid, nickname);
@@ -791,6 +785,28 @@ export function roomMethods({ config, policy, store, passwords, joining }) {
         },
 
         /**
+         * Destroys a room we own (XEP-0045 § 10.9), and forgets it, so that a
+         * restart doesn't try to rejoin it. Its occupants are told, with the
+         * reason, if given. We needn't be in it.
+         * @param {Object} params
+         * @param {string} params.room - The room's JID, or the name of one we know
+         * @param {string} [params.reason] - Why it's destroyed
+         * @returns {Promise<{ room: string }>}
+         */
+        async 'rooms.destroy'({ room, reason }) {
+            const jid = await resolveRoomJID(room, 'room');
+            if (reason !== undefined && typeof reason !== 'string') {
+                throw new RPCError(ERRORS.INVALID_PARAMS, '"reason" must be a string.');
+            }
+            requireConnected('nothing was destroyed');
+            await askRoom(jid, 'destroy it', () => api.rooms.destroy(jid, { reason: reason?.trim() || undefined }));
+            store.remove(jid);
+            const model = await getRoom(jid);
+            if (model && !joining.has(jid)) await forgetAfterJoin(model);
+            return { room: jid };
+        },
+
+        /**
          * Leaves a room, and forgets it, so that a restart doesn't rejoin it.
          * A room we're meant to be in but aren't, because it wouldn't let us
          * back in or we haven't rejoined it yet, is forgotten all the same.
@@ -815,6 +831,31 @@ export function roomMethods({ config, policy, store, passwords, joining }) {
                 conversation: model ? toRoomDTO(model) : { jid, type: 'groupchat', name: null },
                 was_in: entered,
             };
+        },
+
+        /**
+         * Invites someone to a room we're in, with a direct invitation
+         * (XEP-0249), which their client can offer to join. In a members-only
+         * room they're made a member first, so they can.
+         * @param {Object} params
+         * @param {string} params.room - The room's JID, or the name of one we know
+         * @param {string} params.jid - Whom to invite
+         * @param {string} [params.reason] - Why, shown with the invitation
+         * @returns {Promise<{ room: string, jid: string }>}
+         */
+        async 'rooms.invite'({ room, jid, reason }) {
+            const room_jid = await resolveRoomJID(room, 'room');
+            const invitee = parseJID(jid, 'jid');
+            if (reason !== undefined && typeof reason !== 'string') {
+                throw new RPCError(ERRORS.INVALID_PARAMS, '"reason" must be a string.');
+            }
+            requireConnected('nobody was invited');
+            const model = await getRooms(room_jid);
+            if (!model?.isEntered()) {
+                throw new RPCError(ERRORS.NOT_FOUND, `We aren't in ${room_jid}, so we can't invite anyone to it.`);
+            }
+            model.directInvite(invitee, reason?.trim() || undefined);
+            return { room: room_jid, jid: invitee };
         },
 
         /**
@@ -864,7 +905,7 @@ export function roomMethods({ config, policy, store, passwords, joining }) {
                 throw new RPCError(
                     ERRORS.INTERNAL_ERROR,
                     `${service.trim()} didn't list its rooms. Check the service's domain, then try again.`,
-                    { cause: /** @type {Error} */ (e).message },
+                    { cause: /** @type {Error|null} */ (e)?.message, condition: conditionOf(e) },
                 );
             }
         },
