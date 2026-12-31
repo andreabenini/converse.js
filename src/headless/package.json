@@ -80,7 +80,7 @@
     "@types/sdp-transform": "^3.0.0",
     "@types/sizzle": "^2.3.8",
     "dayjs": "^1.11.8",
-    "filesize": "^11.0.13",
+    "filesize": "^11.0.41",
     "he": "^2.0.0",
     "hsluv": "^1.0.1",
     "libomemo.js": "^3.0.0",
